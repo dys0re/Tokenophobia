@@ -1,12 +1,20 @@
 #include "engine/session/report.hpp"
 #include <iostream>
 #include <map>
+#include <cstring>
 
 namespace {
 bool sealed_interval=false;
 std::uint64_t project_calls=0;
 std::size_t live_bytes=0,peak_bytes=0;
 std::map<void*,std::size_t> live_allocations;
+// Fails after capture/FrameReady and transaction begin, before any dispatch.
+class ThrowingObservation final : public tp::clock::IActuator {
+public:
+    tp::clock::DispatchAck dispatch(const tp::abi::ExecutionReceipt&,const tp::abi::ActionPacket&,
+        std::uint32_t) override { throw std::runtime_error("unexpected dispatch"); }
+    tp::abi::MotorState query_observed_state() const override { throw std::runtime_error("observation unavailable"); }
+};
 }
 extern "C" cudaError_t __real_cudaMalloc(void**,std::size_t);
 extern "C" cudaError_t __real_cudaFree(void*);
@@ -38,12 +46,34 @@ int main(int argc,char** argv) {
         require(live_bytes==runtime.telemetry().allocated_bytes,"runtime allocation telemetry mismatch");
         sealed_interval=true;
         std::vector<abi::TokenId> recorded;
+        StepTelemetry baseline;
+        {
+            Session session(runtime,SessionMode::StatelessWindow,false); clock::MockActuator actuator;
+            std::size_t before{},after{},total{}; check(cudaMemGetInfo(&before,&total)); tp_m1_audit_begin();
+            const auto status=session.step_multimodal(raw,prompt,unsigned(first-prompt.begin()),actuator,baseline);
+            const auto calls=tp_m1_audit_end(); check(status); check(cudaMemGetInfo(&after,&total));
+            std::cout<<"multimodal_mode=sequential "; print_step(baseline);
+            require(calls==0 && before==after,"sequential multimodal post-SEAL allocations or VRAM drift");
+            require(baseline.decode_weight_sweeps==baseline.action_tokens.size() && !baseline.burst_proposals,"baseline did not use sequential decode");
+        }
         {
             Session session(runtime,SessionMode::StatelessWindow); clock::MockActuator actuator; StepTelemetry out;
             std::size_t before{},after{},total{}; check(cudaMemGetInfo(&before,&total)); tp_m1_audit_begin();
             const auto status=session.step_multimodal(raw,prompt,unsigned(first-prompt.begin()),actuator,out);
             const auto calls=tp_m1_audit_end(); check(status); check(cudaMemGetInfo(&after,&total));
-            print_step(out);
+            std::cout<<"multimodal_mode=suffix_burst "; print_step(out);
+            auto sequential_packet=baseline.action,burst_packet=out.action;
+            // Transaction/receipt identities intentionally differ between steps.
+            sequential_packet.transaction_id=burst_packet.transaction_id=0;
+            sequential_packet.receipt_id=burst_packet.receipt_id=0;
+            require(baseline.action_tokens==out.action_tokens && baseline.action_wire==out.action_wire &&
+                !std::memcmp(&sequential_packet,&burst_packet,sizeof(sequential_packet)),"multimodal sequential/burst ActionPacket mismatch");
+            require(baseline.tape_pos==out.tape_pos,"multimodal sequential/burst tape position mismatch");
+            require(out.burst_proposals && out.burst_accepted_tokens &&
+                out.committed_tokens_per_weight_sweep>1,"multimodal suffix burst did not reduce weight sweeps");
+            std::cout<<"multimodal_action_packet_payload_bit_exact=1 multimodal_decode_speedup="<<baseline.decode_ms/out.decode_ms
+                <<" sequential_decode_ms="<<baseline.decode_ms<<" burst_decode_ms="<<out.decode_ms
+                <<" sequential_total_ms="<<baseline.total_step_ms<<" burst_total_ms="<<out.total_step_ms<<'\n';
             require(calls==0 && before==after,"multimodal post-SEAL allocations or VRAM drift");
             require(out.action.transaction_id && out.action.receipt_id && out.transaction_phase==abi::TransactionPhase::Committed &&
                 out.receipt_phase==abi::ReceiptPhase::Reconciled && out.reconciled_match && out.frame_evidence_fresh,"multimodal transaction/receipt");
@@ -53,6 +83,18 @@ int main(int argc,char** argv) {
             // Invalid input must fail without consuming a slot or dispatching.
             StepTelemetry invalid; require(!session.step_multimodal({},prompt,unsigned(first-prompt.begin()),actuator,invalid),"short frame accepted");
             require(actuator.total_dispatch_calls()==1,"invalid input side effect");
+        }
+        {
+            Session session(runtime,SessionMode::StatelessWindow); ThrowingObservation unavailable;
+            clock::MockActuator actuator; StepTelemetry out;
+            const auto epoch=session.epoch(); tp_m1_audit_begin();
+            const auto failed=session.step_recorded_replay(recorded,unavailable,out);
+            require(!failed && session.epoch()==epoch,"failed observation published transaction state");
+            check(session.step_recorded_replay(recorded,actuator,out));
+            const auto calls=tp_m1_audit_end();
+            require(calls==0 && actuator.total_dispatch_calls()==1 && session.epoch()==epoch+1 &&
+                out.receipt_phase==abi::ReceiptPhase::Reconciled,"pipeline did not recover after observation failure");
+            std::cout<<"pipeline_failure_recovery=PASS post_seal_allocs="<<calls<<'\n';
         }
         // Preserve the canonical epoch while starting a fresh independent window.
         // Stateless reset runs once, then the persistent session keeps its tape.

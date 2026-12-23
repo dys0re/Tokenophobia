@@ -32,31 +32,19 @@ are pruned to 32 entries; unresolved receipts are retained and apply backpressur
 Existing receipt/grammar/codec/telemetry APIs allocate host strings and map nodes;
 this milestone audits **GPU** runtime/driver allocations, not host heap freedom.
 
-Build without changing the root CMake file (CUDA toolkit and g++-15 required):
+Build and verify through the root CMake/CTest workflow:
 
 ```sh
-flock /tmp/tokenophobia-gpu.lock engine/build.sh
-PYTHONDONTWRITEBYTECODE=1 CUDA_VISIBLE_DEVICES='' python engine/prepare_fixtures.py \
-  --model /home/dry/data/models/OpenSkydive-9B-Single256K-NVFP4
-flock /tmp/tokenophobia-gpu.lock engine/build/tp_engine --info
-flock /tmp/tokenophobia-gpu.lock engine/build/m4_engine_e2e
-flock /tmp/tokenophobia-gpu.lock engine/build/tp_engine --mode replay-10k \
-  --lexicon engine/fixtures/motor.tplexicon \
-  --tokenizer /home/dry/data/models/OpenSkydive-9B-Single256K-NVFP4/tokenizer.json
-flock /tmp/tokenophobia-gpu.lock engine/build/tp_engine --mode smoke \
-  --model /home/dry/data/models/OpenSkydive-9B-Single256K-NVFP4 \
-  --lexicon engine/fixtures/motor.tplexicon \
-  --prompt engine/fixtures/multimodal_prompt.u32 --frame tests/data/m3_desktop.bgrx
+cmake --preset native
+cmake --build --preset native -j 4
+ctest --test-dir build/native --output-on-failure -R 'tp_m4_|tp_engine_'
 ```
 
-The offline fixture helper uses the same tokenizer template and forge lexicon
-packing as `tests/prepare_m2.py`, without preparing unrelated model goldens.
-No Python/framework process is invoked by the runtime. The standalone build
-links the existing test-only allocation interposer into both executables for
-runtime/driver auditing; missing instrumentation is reported as `null`, never
-as zero. The test requires and positively tests the interposer. It also wraps project
-`cudaMalloc`/`cudaFree` calls, checks the exact owned-byte telemetry against live
-allocations, and requires zero live project GPU bytes after runtime destruction.
-
-The test accepts optional `MODEL FIXTURE_DIRECTORY RAW_BGRX` arguments.
-Remove generated `engine/build/` and `engine/fixtures/` after validation.
+CTest prepares the shared M2 fixtures automatically and serializes GPU tests.
+Session uses SuffixProposalSource and BurstVerifier with preallocated speculative
+frontier scratch; rejected prefixes are replayed before correction. The three
+PipelineScheduler streams gate ingress, compute, and dispatch completion.
+The E2E test compares sequential and burst action payloads (excluding unique
+transaction/receipt IDs), records decode timing and committed tokens per sweep,
+and audits runtime/driver GPU allocation calls. Host heap allocations remain.
+See [M4_VERIFICATION.md](../M4_VERIFICATION.md) for results and coverage limits.

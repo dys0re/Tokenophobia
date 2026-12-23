@@ -11,6 +11,8 @@ enum class SessionMode { StatelessWindow, PersistentTape };
 struct StepTelemetry {
     std::uint64_t step_id{}, epoch{}, frame_id{};
     std::uint32_t tape_pos{};
+    std::uint64_t decode_weight_sweeps{}, burst_proposals{}, burst_accepted_tokens{};
+    double committed_tokens_per_weight_sweep{};
     double capture_preprocess_ms{}, vision_ms{}, prefill_ms{}, decode_ms{}, exec_ms{}, total_step_ms{};
     std::vector<abi::TokenId> action_tokens;
     std::string action_wire;
@@ -23,7 +25,7 @@ struct StepTelemetry {
 // One live Session per runtime; synchronous steps, no concurrent callers.
 class Session {
 public:
-    explicit Session(EngineRuntime&,SessionMode = SessionMode::PersistentTape);
+    explicit Session(EngineRuntime&,SessionMode = SessionMode::PersistentTape, bool suffix_burst = true);
     ~Session();
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
@@ -36,8 +38,9 @@ public:
 private:
     EngineRuntime& runtime_;
     SessionMode mode_;
+    bool suffix_burst_;
     std::uint64_t step_id_=0;
-    std::uint64_t capture(std::span<const unsigned char>,bool preprocess);
+    std::uint64_t capture(std::span<const unsigned char>,bool preprocess,bool await_commit = false);
     void complete(StepTelemetry&,clock::IActuator&,const abi::MotorState&,bool aborted);
     void recover() noexcept;
 };

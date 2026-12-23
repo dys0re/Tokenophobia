@@ -31,13 +31,30 @@ void EngineRuntime::Impl::reset_window() {
     meta.tape_pos=0; meta.rope={}; meta.grammar_state=0;
     for (auto& b:bank_memory) check(cudaMemset(b.p,0,b.storage.size()));
     check(tx.initialize(geometry,banks[0],banks[1],meta));
+    check(cudaDeviceSynchronize());
+}
+void EngineRuntime::Impl::forward_tokens(std::span<const abi::TokenId> tokens,abi::FrontierView& f) {
+    require(!tokens.empty() && tokens.size()<=config.max_prompt_tokens,"forward token capacity");
+    const auto stream=pipeline.compute_stream();
+    check(cudaMemcpyAsync(ids.p,tokens.data(),tokens.size_bytes(),cudaMemcpyHostToDevice,stream));
+    for (std::size_t i=0;i<tokens.size();++i) host_positions[i]=std::int32_t(f.tape_pos+f.rope.position_delta+i);
+    check(cudaMemcpyAsync(positions[0].p,host_positions.data(),tokens.size()*4,cudaMemcpyHostToDevice,stream));
+    check(trunk.forward(ids.p,nullptr,int(tokens.size()),
+        {addr(positions[0].p),addr(positions[0].p),addr(positions[0].p),unsigned(tokens.size()),0},tape,f,output.p,stream));
+    // The caller may reuse token/position staging storage when this returns.
+    check(cudaStreamSynchronize(stream));
 }
 void EngineRuntime::Impl::forward_token(abi::TokenId token) {
-    ids.upload(&token,1);
-    auto& f=tx.shadow_frontier();
-    const std::int32_t pos=std::int32_t(f.tape_pos+f.rope.position_delta);
-    positions[0].upload(&pos,1);
-    check(trunk.forward(ids.p,nullptr,1,{addr(positions[0].p),addr(positions[0].p),addr(positions[0].p),1,0},tape,f,output.p));
+    forward_tokens(std::span(&token,1),tx.shadow_frontier());
+}
+void EngineRuntime::Impl::finish_pipeline() {
+    if (!pipeline_pending) return;
+    check(pipeline.record_committed(pipeline_slot));
+    check(pipeline.wait_committed_on_egress(pipeline_slot));
+    // Host actuator dispatch is gated by this egress completion event.
+    check(pipeline.record_egress_done(pipeline_slot));
+    check(pipeline.synchronize_egress(pipeline_slot));
+    pipeline_used[pipeline_slot]=true; pipeline_pending=false;
 }
 EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<Impl>()) {
     auto& r=*impl_; r.config=config; r.telemetry=inspect(config); auto& t=r.telemetry;
@@ -66,6 +83,8 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
     retina::ShmConfig shm; shm.name="/tp_engine_"+std::to_string(getpid())+"_"+std::to_string(serial++);
     shm.slot_count=t.profile.frame_ring_slots; check(r.shm.init(shm)); check(r.ring.init(r.shm));
     t.shm_bytes=r.shm.slot_stride()*r.shm.slot_count();
+    check(r.pipeline.initialize(t.profile.frame_ring_slots));
+    r.pipeline_used.resize(t.profile.frame_ring_slots,false);
     r.recorded_frame.resize(1280*720*4); r.host_positions.resize(config.max_prompt_tokens);
     r.reset_window();
     if (!config.recorded_replay_only) {
@@ -73,7 +92,13 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
         for (auto& p:r.positions) p.allocate(config.max_prompt_tokens);
         r.embedding.allocate(std::size_t(config.max_prompt_tokens)*4096); r.output.allocate(std::size_t(config.max_prompt_tokens)*4096);
         r.trunk.initialize(r.checkpoint.weights(),int(config.max_prompt_tokens),cortex::trunk::fp8_tape_attention);
-        check(r.head.initialize(r.lexicon,1));
+        check(r.head.initialize(r.lexicon,8));
+        if (config.enable_suffix_burst) {
+            require(config.max_prompt_tokens>=8,"suffix burst requires at least eight token slots");
+            r.burst_bank.allocate(bank_bytes);
+            r.proposal=std::make_unique<motor::SuffixProposalSource>(r.lexicon);
+            check(r.verifier.initialize(r.lexicon));
+        }
         if (config.enable_vision) {
             check(retina::compute_vit_grid(1280,720,r.grid));
             r.pixels.allocate(1280*720*4); r.patches.allocate(r.grid.elements());
@@ -90,12 +115,33 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
         check(r.tx.begin_transaction(nullptr));
         check(r.trunk.forward(nullptr,r.embedding.p,int(config.max_prompt_tokens),
             {addr(r.positions[0].p),addr(r.positions[1].p),addr(r.positions[2].p),config.max_prompt_tokens,0},r.tape,r.tx.shadow_frontier(),r.output.p));
-        if (config.max_prompt_tokens<cap) r.forward_token(248077);
+        check(cudaDeviceSynchronize());
+        const auto warm_count=std::min({8u,config.max_prompt_tokens,cap-config.max_prompt_tokens});
+        if (warm_count) {
+            const std::array<abi::TokenId,8> warm{248079,248079,248079,248079,248079,248079,248079,248078};
+            for (unsigned n=1;n<=warm_count;++n) {
+                // Reset the cursor so every warmup shape fits the same tape window.
+                r.tx.shadow_frontier().tape_pos=config.max_prompt_tokens;
+                r.forward_tokens(std::span(warm.data(),n),r.tx.shadow_frontier());
+            }
+        }
         check(r.head.execute(reinterpret_cast<__nv_bfloat16*>(r.tx.shadow_frontier().last_hidden),1,nullptr,r.result.p,nullptr,nullptr));
-        check(cudaDeviceSynchronize()); check(r.tx.abort_transaction()); r.reset_window();
+        check(cudaDeviceSynchronize());
+        if (config.enable_suffix_burst) {
+            std::array<abi::TokenId,8> candidates{}; candidates.fill(248079);
+            std::array<std::uint32_t,8*16> masks{}; masks.fill(~0u);
+            motor::BurstVerifyResult verified{};
+            check(r.verifier.verify(r.head,reinterpret_cast<const __nv_bfloat16*>(r.tx.shadow_frontier().last_hidden),
+                r.output.p,candidates.data(),masks.data(),8,8,verified,r.pipeline.compute_stream()));
+        }
+        check(r.tx.abort_transaction()); r.reset_window();
         t.scratch_bytes=r.trunk.workspace_bytes()+r.vit.workspace_bytes()+r.merger.workspace_bytes()+r.head.gpu_scratch_bytes()+512*4;
         t.scratch_bytes+=r.ids.storage.size()+r.mask.storage.size()+r.result.storage.size()+r.embedding.storage.size()+r.output.storage.size();
         for (auto& p:r.positions) t.scratch_bytes+=p.storage.size();
+        if (config.enable_suffix_burst) {
+            t.scratch_bytes+=r.burst_bank.storage.size()+8*4096*2+8*512*4+
+                8*sizeof(motor::HeadResult)+8*4+8*16*4+512*4+sizeof(motor::BurstVerifyResult);
+        }
         t.scratch_bytes+=r.pixels.storage.size()+r.patches.storage.size()+r.visual_hidden.storage.size()+r.visual_embedding.storage.size();
     }
     t.allocated_bytes=t.tape_bytes+t.frontier_bytes+(config.recorded_replay_only?0:t.lexicon_weight_bytes)+t.scratch_bytes+r.visual_weights.allocation_bytes()+r.checkpoint.allocation_bytes();

@@ -8,6 +8,8 @@
 #include "retina/ring/frame_ring.hpp"
 #include "motor/readout/readout_head.hpp"
 #include "motor/codec/action_codec.hpp"
+#include "motor/burst/suffix_burst.hpp"
+#include "clock/schedule/pipeline_scheduler.hpp"
 #include "clock/transaction/shadow_tx.hpp"
 #include "clock/receipt/receipt_manager.hpp"
 #include <chrono>
@@ -40,7 +42,13 @@ struct EngineRuntime::Impl {
     retina::VitGrid grid;
     detail::Buffer<unsigned char> keys, values, pixels;
     detail::Buffer<__half> key_scales,value_scales;
-    detail::Buffer<unsigned char> bank_memory[2];
+    detail::Buffer<unsigned char> bank_memory[2], burst_bank;
+    clock::PipelineScheduler pipeline;
+    std::size_t pipeline_slot{};
+    bool pipeline_pending=false;
+    std::vector<bool> pipeline_used;
+    std::unique_ptr<motor::IProposalSource> proposal;
+    motor::BurstVerifier verifier;
     clock::FrontierBankGeometry geometry;
     clock::FrontierBankStorage banks[2]{};
     detail::Buffer<__nv_bfloat16> patches, visual_hidden, visual_embedding, embedding, output;
@@ -58,6 +66,8 @@ struct EngineRuntime::Impl {
     std::vector<unsigned char> recorded_frame;
     void reset_window();
     void forward_token(abi::TokenId);
+    void forward_tokens(std::span<const abi::TokenId>, abi::FrontierView&);
+    void finish_pipeline();
     ~Impl() { cudaDeviceSynchronize(); }
 };
 }

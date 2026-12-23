@@ -11,6 +11,7 @@ struct EngineConfig {
     std::optional<abi::ResidencyPolicy> residency_override;
     std::uint64_t headroom_bytes = 0;
     bool enable_vision = true;
+    bool enable_suffix_burst = true;
     // Explicit control-plane-only replay; never substitutes for model inference.
     bool recorded_replay_only = false;
 };

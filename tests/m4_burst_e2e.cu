@@ -6,11 +6,17 @@
 #include "tests/m1_test_utils.hpp"
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
+#include <dlfcn.h>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 
 namespace {
+using AuditBegin = void (*)();
+using AuditEnd = std::uint64_t (*)();
+AuditBegin tp_m1_audit_begin=nullptr;
+AuditEnd tp_m1_audit_end=nullptr;
 bool guarded=false;
 std::uint64_t allocations=0;
 using namespace tp;
@@ -226,6 +232,7 @@ void real(const std::filesystem::path& model,const std::filesystem::path& fixtur
     std::uint64_t weight_sweeps[4]{}; double seconds[4]{};
     for(unsigned mode=0;mode<4;++mode) {
         allocations=0; guarded=true;
+        if(tp_m1_audit_begin) tp_m1_audit_begin();
         reset(); consume(prompt); sweeps=0;
         motor::MotorGrammar grammar(lex);
         bool injected=false;
@@ -289,7 +296,8 @@ void real(const std::filesystem::path& model,const std::filesystem::path& fixtur
             append(prediction.token_id); consume(std::span(&prediction.token_id,1));
         }
         m1::sync(); seconds[mode]=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
-        guarded=false; require(allocations==0,"post-warmup GPU allocations");
+        const auto dynamic_allocations=tp_m1_audit_end?tp_m1_audit_end():0;
+        guarded=false; require(allocations==0 && dynamic_allocations==0,"post-warmup GPU allocations");
         require(grammar.is_complete(),"incomplete action");
         check(motor::decode(sequence[mode],lex,actions[mode],1,1,unsigned(prompt.size())));
         std::cout<<"mode="<<mode<<" sequence=";
@@ -302,7 +310,7 @@ void real(const std::filesystem::path& model,const std::filesystem::path& fixtur
         if(mode>=2) require(injected && (mode==2?stats.aborts>0:stats.partial_replays>0),"missing real transaction branch");
         std::cout<<"mode="<<mode<<" tokens="<<sequence[mode].size()<<" weight_sweeps="<<sweeps
                  <<" fast="<<stats.fast_publishes<<" partial="<<stats.partial_replays<<" abort="<<stats.aborts
-                 <<" allocations=0 seconds="<<seconds[mode]<<'\n';
+                 <<" allocations=0 dynamic_audit="<<(tp_m1_audit_begin?"active":"absent")<<" seconds="<<seconds[mode]<<'\n';
     }
     for(unsigned mode=1;mode<4;++mode) {
         require(sequence[0]==sequence[mode],"sequential/burst token sequence mismatch");
@@ -334,9 +342,17 @@ int main(int argc,char** argv) {
     try {
         require(argc==3,"usage: m4_burst_e2e MODEL FIXTURE");
         std::cout<<std::setprecision(10);
-        // Positive control ensures the linker wrappers actually intercept both calls.
+        // Resolve optional preload hooks dynamically; undefined weak symbols may be
+        // resolved to zero by non-PIE links before the dynamic loader sees them.
+        tp_m1_audit_begin=reinterpret_cast<AuditBegin>(dlsym(RTLD_DEFAULT,"tp_m1_audit_begin"));
+        tp_m1_audit_end=reinterpret_cast<AuditEnd>(dlsym(RTLD_DEFAULT,"tp_m1_audit_end"));
+        // Positive control ensures both direct and optional runtime/driver audits intercept calls.
+        require(bool(tp_m1_audit_begin)==bool(tp_m1_audit_end),"allocation audit symbols unpaired");
+        if(std::getenv("TP_REQUIRE_M1_AUDIT")) require(tp_m1_audit_begin,"dynamic allocation audit required");
+        if(tp_m1_audit_begin) tp_m1_audit_begin();
         guarded=true; void* p{}; check(cudaMalloc(&p,16)); check(cudaFree(p)); guarded=false;
         require(allocations==2,"allocation audit inactive");
+        if(tp_m1_audit_end) require(tp_m1_audit_end()>=2,"dynamic allocation audit inactive");
         synthetic(); real(argv[1],argv[2]); return 0;
-    } catch(const std::exception& e) { guarded=false; std::cerr<<"FAIL: "<<e.what()<<'\n'; return 1; }
+    } catch(const std::exception& e) { if(tp_m1_audit_end) (void)tp_m1_audit_end(); guarded=false; std::cerr<<"FAIL: "<<e.what()<<'\n'; return 1; }
 }

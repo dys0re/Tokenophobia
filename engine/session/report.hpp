@@ -4,10 +4,12 @@
 #include <fstream>
 #include <iostream>
 #include <iomanip>
+#include <dlfcn.h>
+#include <cstdlib>
 // Optional external runtime/driver allocation interposer. Absence is reported,
 // never silently interpreted as evidence of zero allocations.
-extern "C" void tp_m1_audit_begin() __attribute__((weak));
-extern "C" std::uint64_t tp_m1_audit_end() __attribute__((weak));
+inline const auto tp_m1_audit_begin = reinterpret_cast<void(*)()>(dlsym(RTLD_DEFAULT,"tp_m1_audit_begin"));
+inline const auto tp_m1_audit_end = reinterpret_cast<std::uint64_t(*)()>(dlsym(RTLD_DEFAULT,"tp_m1_audit_end"));
 namespace tp::engine {
 template<class T> std::vector<T> read_binary(const std::filesystem::path& path) {
     const auto bytes=std::filesystem::file_size(path);
@@ -26,6 +28,8 @@ inline void print_step(const StepTelemetry& t) {
       <<",\"tape_pos\":"<<t.tape_pos<<",\"frame_id\":"<<t.frame_id
       <<",\"capture_preprocess_ms\":"<<t.capture_preprocess_ms<<",\"vision_ms\":"<<t.vision_ms
       <<",\"prefill_ms\":"<<t.prefill_ms<<",\"decode_ms\":"<<t.decode_ms<<",\"exec_ms\":"<<t.exec_ms
+      <<",\"decode_weight_sweeps\":"<<t.decode_weight_sweeps<<",\"CommittedTokensPerWeightSweep\":"<<t.committed_tokens_per_weight_sweep
+      <<",\"burst_proposals\":"<<t.burst_proposals<<",\"burst_accepted_tokens\":"<<t.burst_accepted_tokens
       <<",\"total_step_ms\":"<<t.total_step_ms<<",\"action_tokens\":[";
     for (std::size_t i=0;i<t.action_tokens.size();++i) { if(i) std::cout<<','; std::cout<<t.action_tokens[i]; }
     std::cout<<"],\"action_wire\":\"";
@@ -51,6 +55,7 @@ inline void replay_10k(Session& session,std::span<const abi::TokenId> tokens,clo
     const auto calls_before=actuator.total_dispatch_calls(),duplicates_before=actuator.duplicate_dispatch_calls();
     StepTelemetry out; std::uint64_t epoch=session.epoch(),aborts=0,commits=0,aborted_effects=0,timeout_cases=0,partial_ack_cases=0,full_accepts=0,partial_accepts=0; std::size_t max_receipts=0;
     const bool audited=tp_m1_audit_begin && tp_m1_audit_end;
+    if (std::getenv("TP_REQUIRE_M1_AUDIT")) require(audited,"allocation interposer required for audited replay");
     if (audited) tp_m1_audit_begin();
     const auto start=Time::now();
     try {
