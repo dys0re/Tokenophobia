@@ -1,0 +1,1 @@
+"""Static device memory compilation."""
