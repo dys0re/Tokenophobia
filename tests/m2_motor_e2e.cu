@@ -16,7 +16,7 @@
 namespace {
 using namespace tp;
 using namespace tp::motor;
-constexpr const char* model="/home/dry/data/models/OpenSkydive-9B-Single256K-NVFP4";
+const char* model="/home/dry/data/models/OpenSkydive-9B-Single256K-NVFP4";
 constexpr std::size_t full_bytes=std::size_t(248320)*4096*2;
 void require(bool v,const std::string& msg) { if(!v) throw std::runtime_error(msg); }
 void check(host::Status s) { require(s.ok(),s.message()); }
@@ -247,9 +247,10 @@ void gpu_tests(const MotorLexicon& lex,const Pinned& weights,const std::vector<s
 }
 int main(int argc,char** argv) {
     try {
-        require(argc<=2,"usage: m2_motor_e2e [existing.tplexicon]");
+        require(argc<=3,"usage: m2_motor_e2e [existing.tplexicon [MODEL_DIRECTORY]]");
+        if(argc==3) model=argv[2];
         FileCleanup generated; std::string path;
-        if(argc==2) path=argv[1];
+        if(argc>=2) path=argv[1];
         else {
             path="/tmp/m2_motor_test.tplexicon"; require(!std::filesystem::exists(path),"temporary lexicon already exists; pass it explicitly or remove it"); generated.path=path;
             std::string command=std::string("python3 -m forge pack-lexicon --model ")+model+" --output "+path;

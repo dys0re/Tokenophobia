@@ -1,5 +1,6 @@
 #include "cortex/trunk/cortex_trunk.hpp"
 #include "cortex/trunk/embedding.hpp"
+#include "core/host/device_probe.hpp"
 #include "cortex/attention/full_attention.hpp"
 #include "cortex/ops/norm/norm_ops.hpp"
 #include "cortex/ops/rope/rope_ops.hpp"
@@ -69,7 +70,7 @@ Status dense(cublasHandle_t handle,const B* x,const B* w,B* y,int t,int in,int w
 }
 }
 Status contiguous_bf16_attention(const abi::TapeView& tape,unsigned layer,
-    const B* q,const B* k,const B* v,B* out,int t,int past,cudaStream_t stream) {
+    const B* q,const B* k,const B* v,B* out,int t,int past,const AttentionContext&,cudaStream_t stream) {
     if (tape.layout!=kContiguousBf16Tape || tape.layer_count!=8 || layer>=8 ||
         tape.kv_heads!=4 || tape.head_dim!=256 || tape.token_stride!=2048 ||
         std::uint64_t(tape.layer_stride)<std::uint64_t(tape.capacity)*2048 ||
@@ -79,10 +80,21 @@ Status contiguous_bf16_attention(const abi::TapeView& tape,unsigned layer,
     auto kp=reinterpret_cast<B*>(tape.keys+offset),vp=reinterpret_cast<B*>(tape.values+offset);
     return attention::causal_gqa_bf16(q,k,v,out,t,past,{kp,vp,int(tape.capacity)},stream);
 }
+Status fp8_tape_attention(const abi::TapeView& view,unsigned layer,
+    const B* q,const B* k,const B* v,B* out,int t,int past,
+    const AttentionContext& ctx,cudaStream_t stream) {
+    if (t<=0 || past<0 || std::uint64_t(past)+unsigned(t)>view.capacity)
+        return invalid("invalid FP8 attention range");
+    auto st=tape::tape_append_kv_bf16(view,layer,unsigned(past),unsigned(t),k,v,stream);
+    if (!st) return st;
+    return tape::tape_gqa_attention_bf16(view,ctx.device,ctx.workspace,layer,q,out,
+        unsigned(t),unsigned(past),unsigned(past)+unsigned(t),stream);
+}
 CortexTrunk::~CortexTrunk() { free(); }
 void CortexTrunk::free() noexcept {
     if (blas_) cublasDestroy(blas_);
     if (workspace_) cudaFree(workspace_);
+    attention_context_={};
     workspace_=nullptr; blas_=nullptr; workspace_bytes_=0; max_seq_len_=0; attention_=nullptr; weights_={};
 }
 void CortexTrunk::initialize(const TrunkWeights& w,int max_seq_len,KVAttention adapter) {
@@ -90,8 +102,15 @@ void CortexTrunk::initialize(const TrunkWeights& w,int max_seq_len,KVAttention a
         throw std::runtime_error("invalid trunk initialization");
     try {
         weights_=w; max_seq_len_=max_seq_len; attention_=adapter;
-        workspace_bytes_=Workspace(nullptr,max_seq_len).bytes;
+        int ordinal=0; check(cudaGetDevice(&ordinal));
+        auto probe=host::probe_device(ordinal,attention_context_.device);
+        if (!probe) throw std::runtime_error(probe.message());
+        const auto base_bytes=abi::align_up_u64(Workspace(nullptr,max_seq_len).bytes);
+        const auto tape_bytes=adapter==fp8_tape_attention ?
+            tape::tape_gqa_workspace_bytes(attention_context_.device,max_seq_len,262144) : 0;
+        workspace_bytes_=base_bytes+tape_bytes;
         check(cudaMalloc(&workspace_,workspace_bytes_));
+        attention_context_.workspace={static_cast<char*>(workspace_)+base_bytes,tape_bytes};
         if (cublasCreate(&blas_)!=CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cublasCreate failed");
         // Reserve library workspace at startup; no changing shapes or handles in forward.
         Workspace ws(workspace_,max_seq_len);
@@ -143,7 +162,7 @@ Status CortexTrunk::forward(const std::uint32_t* ids,const B* embedding,int t,
             TP_TRY(attention::split_q_gate_bf16(ws.qkv,ws.q,ws.z,t,16,256,s));
             TP_TRY(norm(ws.q,w.q_norm,ws.q,t*16,256)); TP_TRY(norm(ws.k,w.k_norm,ws.k,t*4,256));
             TP_TRY(rope::mrope_bf16(ws.q,ws.q,t,16,pos,s)); TP_TRY(rope::mrope_bf16(ws.k,ws.k,t,4,pos,s));
-            TP_TRY(attention_(tape,unsigned(l/4),ws.q,ws.k,ws.v,ws.context,t,int(f.tape_pos),s));
+            TP_TRY(attention_(tape,unsigned(l/4),ws.q,ws.k,ws.v,ws.context,t,int(f.tape_pos),attention_context_,s));
             TP_TRY(attention::apply_output_gate_bf16(ws.context,ws.z,ws.gated,n,s));
             TP_TRY(linear(ws.gated,w.o_proj,ws.projection,4096,4096));
         } else {

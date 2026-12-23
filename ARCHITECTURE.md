@@ -273,6 +273,7 @@ flowchart TD
     TRUNK --> GDN
     TRUNK --> SCAN
     TRUNK --> OPS
+    TRUNK --> TAPE
     ATTN --> TAPE
     ATTN --> OPS
     SCAN --> GDN
@@ -300,6 +301,12 @@ flowchart TD
     FORGE -.-> ABI
     ORACLE -.-> ABI
 ```
+
+M2 编译落地：`tp_trunk` 的 `fp8_tape_attention` 适配器直接依赖 `tp_tape`，
+由初始化期提供 `DeviceSpec` 与固定 Split-KV workspace；前向仅追加 KV 和计算因果注意力。
+M1 的 `tp_attention` 保留独立 BF16 基线，`TP_PHASE=0/1` 不引入 M2 Tape 依赖。
+`tp_motor` 只依赖 ABI、Host、Ops 和 Compact Head；只有集成测试组合 Trunk 与 Motor。
+`cmake/VerifyRuntimeDAG.cmake` 在配置期检查实际目标依赖、无环性及源码包含隔离。
 
 ### 3.2 破除三大循环依赖陷阱
 

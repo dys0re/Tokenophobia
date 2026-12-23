@@ -1,6 +1,4 @@
-// Standalone build (from repository root):
-// flock /tmp/tokenophobia-gpu.lock nvcc -std=c++20 -ccbin g++-15 -arch=native -Xcompiler=-Wall,-Wextra -I.    tests/m2_modelcheck_e2e.cu cortex/trunk/*.cu cortex/trunk/*.cpp    cortex/attention/*.cu cortex/gdn/*.cu cortex/scan/*.cu    cortex/ops/{norm,nvfp4,bf16,rope}/*.cu cortex/ops/dispatch/*.cpp    cortex/ops/backends/generic/*.cpp oracle/fixture/fixture_reader.cpp    -lcublas -lcublasLt -Xlinker=--wrap=cudaMalloc -Xlinker=--wrap=cudaFree    -o /tmp/build_m2_modelcheck_e2e
-// flock /tmp/tokenophobia-gpu.lock /tmp/build_m2_modelcheck_e2e MODEL FIXTURE
+// Build/run through CMake and CTest; tp_m2_prepare creates the independent O4 fixture.
 #include "cortex/trunk/cortex_trunk.hpp"
 #include "cortex/trunk/embedding.hpp"
 #include "oracle/fixture/fixture_reader.hpp"

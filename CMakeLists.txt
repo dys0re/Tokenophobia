@@ -119,3 +119,57 @@ if(TP_PHASE GREATER_EQUAL 1)
       PROPERTIES RESOURCE_LOCK tp_gpu)
   endif()
 endif()
+
+# Phase 2: trunk and motor meet only in integration executables.
+if(TP_PHASE GREATER_EQUAL 2)
+  add_library(tp_tape STATIC cortex/tape/fp8_tape.cu)
+  target_link_libraries(tp_tape PUBLIC tp_abi tp_host tp_device)
+  add_library(tp_trunk STATIC cortex/trunk/embedding.cu
+    cortex/trunk/checkpoint_loader.cpp cortex/trunk/cortex_trunk.cu)
+  target_link_libraries(tp_trunk PUBLIC tp_ops tp_attention tp_gdn tp_scan tp_tape)
+  add_library(tp_motor STATIC motor/lexicon/lexicon.cpp motor/grammar/motor_grammar.cpp
+    motor/codec/action_codec.cpp motor/readout/readout_head.cu)
+  target_link_libraries(tp_motor PUBLIC tp_abi tp_host tp_ops tp_compact_head)
+  foreach(target tp_tape tp_trunk tp_motor)
+    target_compile_options(${target} PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>
+      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+    set_target_properties(${target} PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  endforeach()
+  if(BUILD_TESTING AND TP_BUILD_OFFLINE)
+    add_executable(tp_m2_tape_stress tests/m2_tape_stress.cu)
+    target_link_libraries(tp_m2_tape_stress PRIVATE tp_tape tp_fixture)
+    add_test(NAME tp_m2_tape_stress COMMAND tp_m2_tape_stress "${PROJECT_BINARY_DIR}/gate0/oracle/trap_fp8_kv.tpfixture")
+    set_tests_properties(tp_m2_tape_stress PROPERTIES FIXTURES_REQUIRED oracle_goldens RESOURCE_LOCK tp_gpu TIMEOUT 900)
+    if(TP_BUILD_OFFLINE)
+      add_test(NAME tp_m2_prepare COMMAND "${CMAKE_COMMAND}" -E env
+        "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/tests/prepare_m2.py"
+        --model "${TP_MODEL_DIR}" --output "${PROJECT_BINARY_DIR}/gate2")
+      set_tests_properties(tp_m2_prepare PROPERTIES FIXTURES_SETUP m2_goldens
+        RESOURCE_LOCK tp_gpu TIMEOUT 1800)
+      foreach(name motor modelcheck action)
+        add_executable(tp_m2_${name}_e2e tests/m2_${name}_e2e.cu)
+        target_compile_options(tp_m2_${name}_e2e PRIVATE
+          $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>
+          $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+        set_target_properties(tp_m2_${name}_e2e PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+      endforeach()
+      target_link_libraries(tp_m2_motor_e2e PRIVATE tp_motor)
+      target_link_libraries(tp_m2_modelcheck_e2e PRIVATE tp_trunk tp_fixture)
+      target_link_options(tp_m2_modelcheck_e2e PRIVATE -Wl,--wrap=cudaMalloc -Wl,--wrap=cudaFree)
+      target_link_libraries(tp_m2_action_e2e PRIVATE tp_trunk tp_motor tp_arena)
+      add_test(NAME tp_m2_motor_e2e COMMAND tp_m2_motor_e2e "${PROJECT_BINARY_DIR}/gate2/motor.tplexicon" "${TP_MODEL_DIR}")
+      add_test(NAME tp_m2_modelcheck_e2e COMMAND tp_m2_modelcheck_e2e "${TP_MODEL_DIR}" "${PROJECT_BINARY_DIR}/gate2/m2_trunk_golden.tpfixture")
+      add_test(NAME tp_m2_action_e2e COMMAND tp_m2_action_e2e "${TP_MODEL_DIR}" "${PROJECT_BINARY_DIR}/gate2")
+      set_tests_properties(tp_m2_motor_e2e tp_m2_modelcheck_e2e tp_m2_action_e2e
+        PROPERTIES FIXTURES_REQUIRED m2_goldens RESOURCE_LOCK tp_gpu TIMEOUT 1800)
+    endif()
+    target_compile_options(tp_m2_tape_stress PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+    set_target_properties(tp_m2_tape_stress PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  endif()
+endif()
+if(TARGET tp_m2_action_e2e)
+  target_link_options(tp_m2_action_e2e PRIVATE -Wl,--wrap=cudaMalloc -Wl,--wrap=cudaFree)
+endif()
+include(cmake/VerifyRuntimeDAG.cmake)

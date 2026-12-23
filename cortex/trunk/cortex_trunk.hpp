@@ -1,20 +1,29 @@
 #pragma once
 #include "cortex/trunk/checkpoint_loader.hpp"
 #include "core/abi/state.hpp"
+#include "cortex/tape/fp8_tape.hpp"
 #include <cublas_v2.h>
 
 namespace tp::cortex::trunk {
 // Cache adapter appends K/V at past and writes causal attention context.
 // Implementations must allocate nothing and must not advance the host cursor.
 // The function-pointer boundary is once per attention layer, never per element.
+struct AttentionContext {
+    abi::DeviceSpec device{};
+    tape::TapeAttentionWorkspace workspace{};
+};
 using KVAttention = host::Status (*)(const abi::TapeView&, unsigned layer,
     const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
-    __nv_bfloat16* context, int tokens, int past, cudaStream_t);
+    __nv_bfloat16* context, int tokens, int past, const AttentionContext&, cudaStream_t);
 inline constexpr std::uint32_t kContiguousBf16Tape = 0x42463136;
 // Layout: [8,capacity,4,256], strides in bytes, not the FP8 Tape layout.
 host::Status contiguous_bf16_attention(const abi::TapeView&, unsigned layer,
     const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
-    __nv_bfloat16*, int tokens, int past, cudaStream_t);
+    __nv_bfloat16*, int tokens, int past, const AttentionContext&, cudaStream_t);
+// Native FP8 tape adapter: append then causal split-KV attention.
+host::Status fp8_tape_attention(const abi::TapeView&, unsigned layer,
+    const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
+    __nv_bfloat16*, int tokens, int past, const AttentionContext&, cudaStream_t);
 class CortexTrunk {
 public:
     CortexTrunk() = default;
@@ -41,5 +50,6 @@ private:
     int max_seq_len_{};
     cublasHandle_t blas_{};
     KVAttention attention_{};
+    AttentionContext attention_context_{};
 };
 }
