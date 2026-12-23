@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include "core/abi/scalar.hpp"
 #include "core/abi/device_spec.hpp"
 #include "core/abi/tensor.hpp"
@@ -53,4 +54,57 @@ static_assert(sizeof(MemoryPlanHeader) == 112 && std::is_trivially_copyable_v<Me
 static_assert(sizeof(ManifestHeader) == 48 && std::is_trivially_copyable_v<ManifestHeader>);
 static_assert(sizeof(ManifestTensorRecord) == 192 && std::is_trivially_copyable_v<ManifestTensorRecord>);
 static_assert(sizeof(WorkspaceRequirement) == 32 && std::is_trivially_copyable_v<WorkspaceRequirement>);
+}
+
+// Canonical Forge artifact wire records. Runtime allocation snapshots above use
+// different magic: packed device offsets must never be mistaken for source-shard
+// offsets. All padding here is explicit and zero; see forge/ABI.md.
+namespace tp::abi::offline {
+struct ImageHeader {
+    char magic[8];
+    std::uint32_t version, header_size, flags, crc32;
+    std::uint64_t payload_size, file_size;
+    std::uint8_t reserved[24];
+};
+struct PlanHeader {
+    std::uint64_t arena_bytes, total_bytes, required_headroom, free_bytes;
+    std::uint32_t region_count, workspace_count, alignment, flags;
+    std::uint8_t reserved[16];
+};
+struct RegionRecord {
+    char name[32];
+    std::uint64_t offset, bytes;
+    std::uint32_t kind, alignment;
+    std::uint8_t reserved[8];
+};
+struct WorkspaceRecord {
+    char name[32];
+    std::uint64_t offset, bytes;
+    std::uint32_t first_use, last_use, color, reserved;
+};
+struct ObjectHeader {
+    std::uint8_t fingerprint[32];
+    std::uint32_t tensor_count, artifact_count, tensor_bytes, artifact_bytes;
+    std::uint64_t tensor_offset, json_offset;
+};
+struct SourceTensorRecord {
+    char name[96];
+    std::uint32_t dtype, rank;
+    std::uint64_t offset, bytes;
+    std::uint32_t extent[8], shard_index, reserved;
+    std::uint64_t source_bytes;
+    std::uint8_t padding[8];
+};
+struct ArtifactRecord {
+    char name[32];
+    std::uint8_t sha256[32];
+    std::uint64_t bytes, payload_bytes;
+    std::uint32_t crc32, kind;
+    std::uint8_t reserved[40];
+};
+static_assert(sizeof(ImageHeader)==64 && offsetof(ImageHeader,crc32)==20);
+static_assert(sizeof(PlanHeader)==64 && sizeof(RegionRecord)==64 && sizeof(WorkspaceRecord)==64);
+static_assert(sizeof(ObjectHeader)==64 && sizeof(SourceTensorRecord)==176 && sizeof(ArtifactRecord)==128);
+static_assert(offsetof(SourceTensorRecord,source_bytes)==160);
+static_assert(std::is_trivially_copyable_v<SourceTensorRecord> && std::is_standard_layout_v<ImageHeader>);
 }

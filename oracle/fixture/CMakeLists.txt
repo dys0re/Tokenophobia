@@ -1,0 +1,12 @@
+# Offline only: no CUDA headers, compiler flags, or runtime dependencies.
+add_library(tp_fixture STATIC fixture_reader.cpp)
+target_include_directories(tp_fixture PUBLIC "${PROJECT_SOURCE_DIR}")
+target_compile_features(tp_fixture PUBLIC cxx_std_20)
+target_compile_options(tp_fixture PRIVATE -Wall -Wextra -Wpedantic)
+if(BUILD_TESTING)
+  add_executable(tp_fixture_e2e "${PROJECT_SOURCE_DIR}/tests/fixture_e2e_test.cpp")
+  target_link_libraries(tp_fixture_e2e PRIVATE tp_fixture)
+  target_compile_options(tp_fixture_e2e PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME tp_fixture_e2e COMMAND tp_fixture_e2e "${PROJECT_BINARY_DIR}/gate0/oracle")
+  set_tests_properties(tp_fixture_e2e PROPERTIES FIXTURES_REQUIRED oracle_goldens)
+endif()

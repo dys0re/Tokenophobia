@@ -18,7 +18,7 @@ from forge.plan.memory_colorer import read_memory, solve_memory, write_memory
 MANIFEST_MAGIC = b'TPMANIF\0'
 WEIGHTS_MAGIC = b'TPWEIGH\0'
 OBJECT_HEADER = struct.Struct('<32sIIIIQQ')
-TENSOR_DESCRIPTOR = struct.Struct('<96sIIQQ8II4s')
+TENSOR_DESCRIPTOR = struct.Struct('<96sIIQQ8II4sQ8s')
 ARTIFACT_DESCRIPTOR = struct.Struct('<32s32sQQII40s')
 DTYPES = {'BF16': 0, 'F32': 2, 'F8_E4M3': 3, 'U8': 6}
 DTYPES_REVERSE = {v: k for k, v in DTYPES.items()}
@@ -44,10 +44,10 @@ def _read_string(raw):
     return value.decode('utf-8')
 
 
-def _tensor_descriptor(record, shard_index, offset=None):
+def _tensor_descriptor(record, shard_index, offset=None, source_bytes=0):
     return TENSOR_DESCRIPTOR.pack(_cstring(record.name, 96), DTYPES[record.dtype], len(record.shape),
                                   record.offset if offset is None else offset, record.nbytes,
-                                  *(list(record.shape) + [0] * (8 - len(record.shape))), shard_index, bytes(4))
+                                  *(list(record.shape) + [0] * (8 - len(record.shape))), shard_index, bytes(4), source_bytes, bytes(8))
 
 
 def _read_tensor(data, offset):
@@ -55,13 +55,14 @@ def _read_tensor(data, offset):
     name, dtype, rank, start, size = fields[:5]
     extents, shard, reserved = fields[5:13], fields[13], fields[14]
     require(dtype in DTYPES_REVERSE and 0 < rank <= 8 and not any(reserved)
-            and all(d > 0 for d in extents[:rank]) and not any(extents[rank:]), 'invalid tensor descriptor')
+            and not any(fields[16]) and all(d > 0 for d in extents[:rank]) and not any(extents[rank:]), 'invalid tensor descriptor')
     import math
     dtype = DTYPES_REVERSE[dtype]
     shape = list(extents[:rank])
     require(math.prod(shape) * DTYPE_BYTES[dtype] == size, 'tensor byte count mismatch')
+    require(not fields[15] or start <= fields[15] and size <= fields[15] - start, 'source tensor bounds')
     return {'name': _read_string(name), 'dtype': dtype, 'shape': shape,
-            'offset': start, 'nbytes': size, 'shard_index': shard}
+            'offset': start, 'nbytes': size, 'shard_index': shard, 'source_bytes': fields[15]}
 
 
 def write_weights(path, catalog, names, fingerprint):
@@ -143,7 +144,8 @@ def write_manifest(path, catalog, fingerprint, artifact_paths):
                                     TENSOR_DESCRIPTOR.size, ARTIFACT_DESCRIPTOR.size, tensor_offset, json_offset)
     for i, record in enumerate(records):
         start = tensor_offset - 64 + i * TENSOR_DESCRIPTOR.size
-        payload[start:start + TENSOR_DESCRIPTOR.size] = _tensor_descriptor(record, shards.index(record.shard))
+        payload[start:start + TENSOR_DESCRIPTOR.size] = _tensor_descriptor(record, shards.index(record.shard),
+                source_bytes=(catalog.model_dir / record.shard).stat().st_size)
     for i, (kind, artifact) in enumerate(artifact_paths):
         artifact = Path(artifact)
         with artifact.open('rb') as f:
@@ -173,7 +175,8 @@ def read_manifest(path, verify_artifacts=True):
     require(len({r['name'] for r in tensors}) == count, 'duplicate manifest tensor')
     for tensor in tensors:
         require(tensor['shard_index'] < len(metadata['shards']), 'invalid shard reference')
-        require(tensor['offset'] + tensor['nbytes'] <= metadata['shards'][tensor['shard_index']]['bytes'],
+        require(tensor['source_bytes'] == metadata['shards'][tensor['shard_index']]['bytes']
+                and tensor['offset'] + tensor['nbytes'] <= tensor['source_bytes'],
                 'invalid source tensor bounds')
     artifacts = []
     kinds = []

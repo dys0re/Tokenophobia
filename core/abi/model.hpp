@@ -18,6 +18,9 @@ struct alignas(16) ModelDescriptor {
     std::uint32_t nvfp4_group_size, mrope_sections[3], partial_rotary_num, partial_rotary_den;
     std::uint32_t reserved[2];
 };
+// Exact checkpoint payload sizes, not device capacity assumptions.
+inline constexpr std::uint64_t kCheckpointWeightBytes = 9558604928ull;
+inline constexpr std::uint64_t kLmHeadWeightBytes = 2034237440ull;
 inline constexpr ModelDescriptor kOpenSkydive9B = {
     32, 248320, 4096, 512, 16, 4, 256, 24, 16, 32, 128, 4,
     27, 1152, 880, 262144, 16, {11,11,10}, 1, 4, {0,0}};

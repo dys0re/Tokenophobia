@@ -17,3 +17,19 @@ host::Status deserialize_manifest(std::span<const std::byte>, Manifest&);
 host::Status write_image(const std::string& path, std::span<const std::byte>);
 host::Status read_image(const std::string& path, BinaryImage&);
 }
+
+namespace tp::arena {
+// Source checkpoint catalog, intentionally distinct from a packed-device Manifest.
+struct CheckpointManifest {
+    abi::offline::ObjectHeader header{};
+    std::vector<abi::offline::SourceTensorRecord> tensors;
+    std::vector<abi::offline::ArtifactRecord> artifacts;
+    std::string metadata; // Opaque offline metadata; never used for runtime bounds.
+};
+host::Status deserialize_manifest(std::span<const std::byte>, CheckpointManifest&);
+// Checks both images and their manifest linkage. SHA256 companion verification
+// remains the offline compiler's validate_bundle responsibility.
+host::Status validate_forge_bundle(std::span<const std::byte> memory,
+                                 std::span<const std::byte> manifest,
+                                 MemoryPlan&, CheckpointManifest&);
+}

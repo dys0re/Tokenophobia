@@ -6,12 +6,24 @@ counts are **uint64**, never pointers or `size_t`. Reserved bytes and padding
 are zero. No native Python, PyTorch, pickle, STL or CUDA object is serialized.
 Dimensions describe checkpoint logical order, independent of device capability.
 
-There were no `core/abi` headers in this worktree when this format was introduced.
-These explicit layouts are the integration contract for the parallel C++20
-reader implementation; this is not a claim of compatibility with an unseen or
-subsequently changed runtime schema. The E2E suite compiles independent C++20 POD
-structs and checks their sizes and offsets. A reader on a big-endian host must
-explicitly decode little-endian fields rather than reinterpret native structs.
+The canonical C++20 declarations live in `core/abi/memory.hpp`, namespace
+`tp::abi::offline`. The Forge suite compiles those actual headers; `tp_abi_check`
+compares every field under GCC and NVCC. `tp_arena` reads these images directly:
+`deserialize_memory_plan` accepts the Forge envelope, and the
+`CheckpointManifest` overload of `deserialize_manifest` validates source tensor
+bounds using POD shard sizes, without interpreting JSON at runtime.
+`validate_forge_bundle` also checks the manifest/memory CRC and length linkage
+and the exact M0 checkpoint tensor/payload totals. Offline `validate_bundle`
+verifies **all** companion SHA256 digests and their full contents.
+
+The older runtime `MemoryPlanHeader` / `ManifestHeader` formats are **internal
+allocation snapshots**, with different magic and FNV checksums. They are not
+Forge artifact declarations. A packed-device `ManifestTensorRecord` refers to
+a separate packed weights image; a Forge `SourceTensorRecord` refers to a
+checkpoint shard. The types and loader overloads intentionally prevent treating
+source offsets as device offsets. Both memory loaders yield the same validated,
+guarded `MemoryPlan`; CTest compares every resulting allocation with the C++
+builder. Version 1 native C++ decoding requires a little-endian host.
 
 ## Shared ImageHeader (64 bytes)
 
@@ -71,7 +83,7 @@ PlanHeader (`<QQQQIIII16s`), offsets relative to its beginning:
 | 8 | uint64 | total_bytes (arena + external reserve) |
 | 16 | uint64 | required_headroom_bytes |
 | 24 | uint64 | free_bytes = budget - total_bytes |
-| 32 | uint32 | region_count = 11 |
+| 32 | uint32 | region_count = 12 |
 | 36 | uint32 | workspace_count = 9 |
 | 40 | uint32 | region_alignment = 256 |
 | 44 | uint32 | flags = 0 |
@@ -111,10 +123,13 @@ RegionDescriptor (`<32sQQII8s`):
 
 Canonical order: `W_BASE`, `W_LEXICON`, `KV_DATA`, `KV_SCALE`,
 `FRONTIER_BANKS`, `DELTA_PRIMARY`, `DELTA_AUX`, `FRAME_RING`,
-`WORKSPACE_COLORED`, `WEIGHT_LAYOUT_META`, `GRAPH_RUNTIME`.
+`WORKSPACE_COLORED`, `WEIGHT_LAYOUT_META`, `CONTROL`, `GRAPH_RUNTIME`.
 `GRAPH_RUNTIME` is an accounting reservation, **not an allocation inside the
 arena**; its offset equals `arena_bytes`. All offsets and sizes are multiples of
-256. `W_BASE` includes `lm_head` only under `FullLmHeadResident`; `W_LEXICON`
+256. Each of the 11 arena allocations has a 256-byte guard before and after
+its payload. `W_BASE` begins at 256; subsequent payloads begin 512 bytes after
+the previous payload ends. `CONTROL` reserves 256 payload bytes. Guard bytes
+are included in arena/budget/headroom accounting. `W_BASE` includes `lm_head` only under `FullLmHeadResident`; `W_LEXICON`
 always contains the 4 MiB compact head. Map arrays live in layout metadata.
 
 WorkspaceDescriptor (`<32sQQIIII`):
@@ -180,7 +195,7 @@ then filled with the smallest unused valid tokenizer IDs up to exactly 512.
 | 0 | uint8[32] | model SHA256 fingerprint |
 | 32 | uint32 | tensor_count |
 | 36 | uint32 | artifact_count (0 for weights) |
-| 40 | uint32 | tensor_descriptor_size = 160 |
+| 40 | uint32 | tensor_descriptor_size = 176 |
 | 44 | uint32 | artifact_descriptor_size = 128 (0 for weights) |
 | 48 | uint64 | tensor_offset = 256, absolute |
 | 56 | uint64 | JSON offset (manifest), weight data offset (weights), absolute |
@@ -192,7 +207,7 @@ and file bytes. No filesystem timestamps, absolute paths or GPU properties
 enter this fingerprint. All artifact bytes are deterministic for the same
 model, selected tensor set and profile.
 
-TensorDescriptor (`<96sIIQQ8II4s`), 160 bytes:
+TensorDescriptor (`<96sIIQQ8II4sQ8s`), 176 bytes:
 
 | Offset | Type | Field |
 |---:|---|---|
@@ -204,6 +219,8 @@ TensorDescriptor (`<96sIIQQ8II4s`), 160 bytes:
 | 120 | uint32[8] | extents; unused dimensions zero |
 | 152 | uint32 | shard index in JSON shard list (manifest); zero in weights |
 | 156 | uint8[4] | reserved |
+| 160 | uint64 | source shard file bytes (manifest); zero in weights |
+| 168 | uint8[8] | reserved |
 
 DType IDs match architecture §4.2: BF16=0, FP16=1, FP32=2, FP8_E4M3=3,
 NVFP4=4, I32=5, U8=6. Source safetensors `F32` maps to FP32; `F8_E4M3`
@@ -214,7 +231,7 @@ source descriptors use only BF16, FP32, FP8_E4M3 and U8.
 ### `.tpmanifest`
 
 Tensor descriptors are sorted by name. Artifact descriptors start at
-`align256(tensor_offset + tensor_count * 160)`. JSON begins at
+`align256(tensor_offset + tensor_count * 176)`. JSON begins at
 `align256(artifact_offset + artifact_count * 128)`. All intervening padding is
 zero. JSON is UTF-8, sorted keys, compact separators, no trailing newline; it
 contains the weight map, circuit/norm/rope/quantization contracts, shard names
@@ -240,7 +257,7 @@ companion headers, binary semantics and the weights' model fingerprint.
 ### `.tpweights`
 
 After TensorDescriptors, the data section begins at
-`align256(256 + tensor_count * 160)`. Each tensor payload begins at the next
+`align256(256 + tensor_count * 176)`. Each tensor payload begins at the next
 256B boundary; padding is zero. Final tensor ends exactly at end-of-file.
 Supports arbitrary named slices and the full checkpoint, streaming output,
 CRC validation and descriptor reads without materializing all weights in RAM.
@@ -285,5 +302,5 @@ slice list, the CLI emits layer-0 GDN `in_proj_z` and its two scales.
 The standard-library unittest gate remains pytest-discoverable and needs no
 pytest installation in the model virtualenv. It exercises the full catalog,
 all six NVFP4 projection types, all byte/nibble codebooks, compact BF16 rows,
-three full-tape profiles, constrained tapes, independent C++20 POD layout,
+three full-tape profiles, constrained tapes, shared C++20 POD layout,
 all CLI commands, deterministic bundle output and corruption rejection.

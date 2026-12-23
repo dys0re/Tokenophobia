@@ -106,8 +106,8 @@ This environment lacks pytest in the required venv. Verification used a copy of
 the existing host's pure-Python pytest and dependencies under
 `/tmp/tokenophobia-pytest-deps` via `PYTHONPATH`, with plugin autoload disabled.
 The venv was neither installed into nor modified. Cache/bytecode output was
-redirected or disabled for the final run. The exact stdout/stderr transcript is
-in [verification/pytest-output.txt](verification/pytest-output.txt).
+kept outside the source tree. Integrated Gate 0 commands and results are
+in [../M0_VERIFICATION.md](../M0_VERIFICATION.md).
 
 The suite exports the actual checkpoint on CPU, verifies all eight fixtures and
 byte-preserving round trips, independently checks math using Torch CPU, and
@@ -118,3 +118,8 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror \
   oracle/fixture/fixture_reader.cpp tests/fixture_e2e_test.cpp -o /tmp/tp_fixture_e2e
 /tmp/tp_fixture_e2e /tmp/tokenophobia-goldens
 ```
+
+With `TP_BUILD_OFFLINE=ON`, CMake builds the pure C++20 `tp_fixture` static
+library and registers `tp_fixture_e2e`. CTest automatically generates the eight
+real-checkpoint fixtures on CPU through its `oracle_goldens` setup fixture.
+The native preset enables this; runtime targets do not link `tp_fixture`.

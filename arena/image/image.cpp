@@ -55,7 +55,10 @@ host::Status serialize_memory_plan(const MemoryPlan& plan, BinaryImage& out) {
     header.profile=plan.profile; header.arena_bytes=plan.arena_bytes;
     return encode(header,plan.allocations,out);
 }
+host::Status deserialize_forge_memory(std::span<const std::byte>, MemoryPlan&);
 host::Status deserialize_memory_plan(std::span<const std::byte> bytes, MemoryPlan& out) {
+    if (bytes.size()>=8 && std::memcmp(bytes.data(),"TPMEMRY\0",8)==0)
+        return deserialize_forge_memory(bytes,out);
     abi::MemoryPlanHeader header{}; MemoryPlan plan;
     auto status=decode(bytes,abi::kMemoryMagic,header,plan.allocations); if (!status) return status;
     plan.profile=header.profile; plan.arena_bytes=header.arena_bytes;

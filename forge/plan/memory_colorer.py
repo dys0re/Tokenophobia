@@ -132,27 +132,28 @@ class MemoryPlan:
         p = self.profile
         names = ['W_BASE', 'W_LEXICON', 'KV_DATA', 'KV_SCALE', 'FRONTIER_BANKS',
                  'DELTA_PRIMARY', 'DELTA_AUX', 'FRAME_RING', 'WORKSPACE_COLORED',
-                 'WEIGHT_LAYOUT_META', 'GRAPH_RUNTIME']
+                 'WEIGHT_LAYOUT_META', 'CONTROL', 'GRAPH_RUNTIME']
         if [r.name for r in self.regions] != names:
             raise ValueError('missing or reordered memory regions')
-        if (not 0 < p.max_tape_len <= 262144 or p.delta_max_nodes <= 0 or p.delta_max_depth != 8
+        if (not 0 < p.max_tape_len <= 262144 or not 0 < p.delta_max_nodes <= 65536 or p.delta_max_depth != 8
                 or p.frame_ring_slots != 4 or p.enable_p1_delta != 1 or p.enable_islands not in (0, 1)
                 or p.residency not in (ResidencyPolicy.CompactOnly, ResidencyPolicy.FullLmHeadResident)
                 or self.required_headroom < 0 or self.free_bytes < self.required_headroom):
             raise ValueError('invalid profile or memory budget')
         end = 0
         for r in self.regions:
-            if r.offset != end or r.offset % 256 or r.size <= 0 or r.size % 256:
+            if r.offset != end + (0 if r.kind else 256) or r.offset % 256 or r.size <= 0 or r.size % 256:
                 raise ValueError('illegal region alignment/overlap/gap')
             if r.kind != (1 if r.name == 'GRAPH_RUNTIME' else 0):
                 raise ValueError('invalid region kind')
-            end = r.offset + r.size
+            end = r.offset + r.size + (0 if r.kind else 256)
         by_name = {r.name: r for r in self.regions}
         if (end != self.total_bytes or by_name['GRAPH_RUNTIME'].offset != self.arena_bytes
                 or by_name['GRAPH_RUNTIME'].size != p.external_reserve
                 or by_name['WORKSPACE_COLORED'].size != p.workspace_bytes
                 or by_name['KV_DATA'].size != align(p.max_tape_len * 16384)
                 or by_name['KV_SCALE'].size != align(p.max_tape_len * 128)
+                or by_name['CONTROL'].size != 256
                 or by_name['W_LEXICON'].size != 4 * MIB
                 or by_name['FRONTIER_BANKS'].size != 104 * MIB
                 or by_name['FRAME_RING'].size < p.frame_ring_slots * 3840 * 2160 * 4
@@ -216,16 +217,16 @@ def solve_memory(catalog, device=None, *, vram_budget=None, max_tape_len=262144,
                 ('KV_DATA', align(length * 16384)), ('KV_SCALE', align(length * 128)),
                 ('FRONTIER_BANKS', 104 * MIB), ('DELTA_PRIMARY', primary), ('DELTA_AUX', auxiliary),
                 ('FRAME_RING', 128 * MIB), ('WORKSPACE_COLORED', workspace_bytes),
-                ('WEIGHT_LAYOUT_META', 256 * MIB), ('GRAPH_RUNTIME', external)]
+                ('WEIGHT_LAYOUT_META', 256 * MIB), ('CONTROL', 256), ('GRAPH_RUNTIME', external)]
 
     policy = ResidencyPolicy.CompactOnly
-    if sum(size for _, size in sizes(ResidencyPolicy.FullLmHeadResident, max_tape_len)) + headroom <= vram_budget:
+    if sum(size for _, size in sizes(ResidencyPolicy.FullLmHeadResident, max_tape_len)) + 11 * 512 + headroom <= vram_budget:
         policy = ResidencyPolicy.FullLmHeadResident
     # Monotonic byte-accurate bisection also handles partial tapes under tight budgets.
     lo, hi = 0, max_tape_len
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        if sum(size for _, size in sizes(policy, mid)) + headroom <= vram_budget:
+        if sum(size for _, size in sizes(policy, mid)) + 11 * 512 + headroom <= vram_budget:
             lo = mid
         else:
             hi = mid - 1
@@ -233,8 +234,9 @@ def solve_memory(catalog, device=None, *, vram_budget=None, max_tape_len=262144,
         raise ValueError('budget cannot fit fixed regions and one tape token')
     regions, cursor = [], 0
     for name, size in sizes(policy, lo):
-        regions.append(Region(name, cursor, size, int(name == 'GRAPH_RUNTIME')))
-        cursor += size
+        external_region = name == 'GRAPH_RUNTIME'
+        regions.append(Region(name, cursor + (0 if external_region else 256), size, int(external_region)))
+        cursor += size + (0 if external_region else 512)
     profile = TargetProfile(vram_budget, external, workspace_bytes, lo, delta_max_nodes, residency=policy)
     return MemoryPlan(profile, regions, color_workspace(workspace_bytes), cursor - external,
                       cursor, headroom).validate()

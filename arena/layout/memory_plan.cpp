@@ -36,14 +36,15 @@ Status partition_sizes(const abi::TargetProfile& p, std::vector<std::uint64_t>& 
         return invalid("invalid profile dimensions or budget");
     std::uint64_t weights;
     switch (p.residency) {
-        case abi::ResidencyPolicy::CompactOnly: weights=7176*kMiB; break;
-        case abi::ResidencyPolicy::FullLmHeadResident: weights=9116*kMiB; break;
+        case abi::ResidencyPolicy::CompactOnly: weights=abi::align_up_u64(abi::kCheckpointWeightBytes-abi::kLmHeadWeightBytes); break;
+        case abi::ResidencyPolicy::FullLmHeadResident: weights=abi::align_up_u64(abi::kCheckpointWeightBytes); break;
         case abi::ResidencyPolicy::HotEmbedTiered: weights=5240*kMiB; break;
         default: return invalid("invalid residency policy");
     }
     sizes={weights,4*kMiB,std::uint64_t{p.max_tape_len}*16384,
         std::uint64_t{p.max_tape_len}*128,104*kMiB,
-        std::uint64_t{p.delta_max_nodes}*789504+16*kMiB,16*kMiB,
+        abi::align_up_u64(std::uint64_t{p.delta_max_nodes}*(789504+256),16*kMiB),
+        abi::align_up_u64(std::uint64_t{p.delta_max_nodes}*256*1024,16*kMiB),
         128*kMiB,p.workspace_bytes,256*kMiB,256};
     if (p.reserved & abi::kScaledSmokeProfile) {
         if (p.vram_budget_bytes > kGiB || p.vram_budget_bytes < 16*kMiB)

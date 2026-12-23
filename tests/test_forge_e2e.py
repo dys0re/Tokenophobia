@@ -199,7 +199,7 @@ def check_tight_budget_and_memory_rejection(case, catalog, tmp_path):
     path = tmp_path / 'bad.tpmemory'
     write_memory(path, plan)
     payload = bytearray(read_image(path, MEMORY_MAGIC))
-    struct.pack_into('<Q', payload, 128 + 32, 256)  # W_BASE must start at offset 0
+    struct.pack_into('<Q', payload, 128 + 32, 0)  # W_BASE must follow its 256-byte guard
     write_image(path, MEMORY_MAGIC, payload)
     with case.assertRaisesRegex(ValueError, 'alignment/overlap/gap'):
         read_memory(path)
@@ -273,26 +273,17 @@ def check_pod_cpp20_layout(case, tmp_path):
     assert compiler, 'C++20 compiler required for ABI conformance gate'
     source = tmp_path / 'abi.cpp'
     source.write_text(r'''
-#include <cstddef>
-#include <cstdint>
-#include <type_traits>
-using u32 = std::uint32_t; using u64 = std::uint64_t;
-struct ImageHeader { char magic[8]; u32 version, header_size, flags, crc32;
-                     u64 payload_size, file_size; char reserved[24]; };
-struct ObjectHeader { char fingerprint[32]; u32 tensors, artifacts, tensor_size, artifact_size;
-                      u64 tensor_offset, json_or_data_offset; };
-struct Tensor { char name[96]; u32 dtype, rank; u64 offset, bytes; u32 extent[8], shard; char reserved[4]; };
-struct Region { char name[32]; u64 offset, size; u32 kind, alignment; char reserved[8]; };
-struct Workspace { char name[32]; u64 offset, size; u32 first_use, last_use, color, reserved; };
-struct alignas(16) TargetProfile { u64 budget, external, workspace;
-    u32 tape_len, nodes, depth, slots, residency, delta, islands, reserved; };
+#include "core/abi/memory.hpp"
+using namespace tp::abi::offline;
 static_assert(sizeof(ImageHeader)==64 && offsetof(ImageHeader,crc32)==20);
-static_assert(sizeof(ObjectHeader)==64 && sizeof(Tensor)==160);
-static_assert(sizeof(Region)==64 && sizeof(Workspace)==64 && sizeof(TargetProfile)==64);
-static_assert(std::is_trivially_copyable_v<ImageHeader> && std::is_standard_layout_v<Tensor>);
+static_assert(sizeof(ObjectHeader)==64 && sizeof(SourceTensorRecord)==176);
+static_assert(offsetof(SourceTensorRecord,source_bytes)==160);
+static_assert(sizeof(RegionRecord)==64 && sizeof(WorkspaceRecord)==64);
+static_assert(sizeof(tp::abi::TargetProfile)==64);
 int main() {}
 ''')
-    subprocess.run([compiler, '-std=c++20', '-Wall', '-Wextra', '-pedantic', str(source), '-o', str(tmp_path / 'abi')],
+    subprocess.run([compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-pedantic',
+                    '-I', str(ROOT), str(source), '-o', str(tmp_path / 'abi')],
                    check=True, capture_output=True, text=True)
     subprocess.run([str(tmp_path / 'abi')], check=True)
 
