@@ -1,0 +1,45 @@
+#pragma once
+#include "cortex/trunk/checkpoint_loader.hpp"
+#include "core/abi/state.hpp"
+#include <cublas_v2.h>
+
+namespace tp::cortex::trunk {
+// Cache adapter appends K/V at past and writes causal attention context.
+// Implementations must allocate nothing and must not advance the host cursor.
+// The function-pointer boundary is once per attention layer, never per element.
+using KVAttention = host::Status (*)(const abi::TapeView&, unsigned layer,
+    const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+    __nv_bfloat16* context, int tokens, int past, cudaStream_t);
+inline constexpr std::uint32_t kContiguousBf16Tape = 0x42463136;
+// Layout: [8,capacity,4,256], strides in bytes, not the FP8 Tape layout.
+host::Status contiguous_bf16_attention(const abi::TapeView&, unsigned layer,
+    const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
+    __nv_bfloat16*, int tokens, int past, cudaStream_t);
+class CortexTrunk {
+public:
+    CortexTrunk() = default;
+    ~CortexTrunk();
+    CortexTrunk(const CortexTrunk&) = delete;
+    CortexTrunk& operator=(const CortexTrunk&) = delete;
+    // Own one static workspace; weights and all state are externally owned.
+    void initialize(const TrunkWeights&, int max_seq_len,
+                    KVAttention adapter = contiguous_bf16_attention);
+    void free() noexcept;
+    std::size_t workspace_bytes() const { return workspace_bytes_; }
+    // Exactly one of IDs/embeddings must be nonnull. Disjoint BF16 output [T,4096].
+    // Positions are device i32; Frontier points at [24,32,128,128] FP32 S,
+    // [24,3,8192] BF16 tails and [4096] BF16 last_hidden. Banks are selected by
+    // the caller's addresses. On enqueue success only tape_pos is advanced;
+    // stream completion is the caller's responsibility before state reuse.
+    host::Status forward(const std::uint32_t* ids, const __nv_bfloat16* embeddings,
+        int tokens, const abi::PositionPlan&, const abi::TapeView&,
+        abi::FrontierView&, __nv_bfloat16* output, cudaStream_t = nullptr);
+private:
+    TrunkWeights weights_{};
+    void* workspace_{};
+    std::size_t workspace_bytes_{};
+    int max_seq_len_{};
+    cublasHandle_t blas_{};
+    KVAttention attention_{};
+};
+}
