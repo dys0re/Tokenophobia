@@ -1,0 +1,40 @@
+# Build artifacts
+build/
+build-*/
+out/
+CMakeFiles/
+CMakeCache.txt
+*.o
+*.a
+*.so
+*.cubin
+*.ptx
+*.fatbin
+compile_commands.json
+
+# Large binary weights, fixtures & runtime dumps
+*.tpweights
+*.tpfixture
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.npy
+*.npz
+fixtures/
+artifacts/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
