@@ -20,7 +20,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 import torch
 from safetensors import safe_open
-from transformers import Qwen2VLImageProcessorFast
+from transformers import Qwen2VLImageProcessor
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5VisionConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel, Qwen3_5Model
 from oracle.fixture.io import Tensor, write_fixture
@@ -61,6 +61,7 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--intermediates', action='store_true', help='export red-image block checkpoints for numerical diagnosis')
     args = parser.parse_args()
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(4)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -79,11 +80,12 @@ def main():
                     weights[name.removeprefix('model.visual.')] = f.get_tensor(name)
     assert len(weights) == 333
     model.load_state_dict(weights, strict=True, assign=True)
-    # rotary inv_freq is nonpersistent, so materialize it independently of meta.
-    model.rotary_pos_emb.inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 36, 2, dtype=torch.float32) / 36))
+    # Reconstruct the independent Transformers rotary module on CPU: both
+    # inv_freq and original_inv_freq are nonpersistent and absent from the checkpoint.
+    model.rotary_pos_emb = type(model.rotary_pos_emb)(vc)
     model = model.eval().float().cuda()
     del weights
-    processor = Qwen2VLImageProcessorFast.from_pretrained(args.model, local_files_only=True)
+    processor = Qwen2VLImageProcessor.from_pretrained(args.model, local_files_only=True)
     tensors = {}
     for name, image in zip(CASES, images()):
         processed = processor(images=image, return_tensors='pt')
@@ -108,7 +110,12 @@ def main():
             hooks.append(block.attn.proj.register_forward_pre_hook(context_hook))
             for i, block in enumerate(model.blocks):
                 hooks.append(block.register_forward_hook(save(f'block{i}')))
-            tensors['debug.position'] = bf16(model.fast_pos_embed_interpolate(grid.cuda()))
+            from transformers.vision_utils import get_vision_interpolation_indices_and_weights
+            indices, coefficients = get_vision_interpolation_indices_and_weights(
+                grid.cuda(), num_grid_per_side=model.num_grid_per_side,
+                mode=model.interpolation_mode, align_corners=model.interpolation_align_corners,
+                spatial_merge_size=model.spatial_merge_size)
+            tensors['debug.position'] = bf16((model.pos_embed(indices) * coefficients[:, :, None]).sum(1))
         # Fix the independent oracle to FP32 math SDPA and the public BF16 I/O.
         # All modules and operations below are the installed Transformers tower.
         with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):

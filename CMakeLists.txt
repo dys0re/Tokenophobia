@@ -172,4 +172,56 @@ endif()
 if(TARGET tp_m2_action_e2e)
   target_link_options(tp_m2_action_e2e PRIVATE -Wl,--wrap=cudaMalloc -Wl,--wrap=cudaFree)
 endif()
+# Phase 3 modules meet only in the closed-loop composition root.
+if(TP_PHASE GREATER_EQUAL 3)
+  add_library(tp_frame_ring STATIC retina/transport/shm_transport.cpp
+    retina/ring/frame_ring.cpp retina/preprocess/frame_preprocess.cu)
+  target_link_libraries(tp_frame_ring PUBLIC tp_abi tp_host tp_device rt pthread)
+  add_library(tp_retina STATIC retina/vit/vit_loader.cpp retina/vit/vit_encoder.cu
+    retina/merger/spatial_merger.cu)
+  target_link_libraries(tp_retina PUBLIC tp_frame_ring tp_ops)
+  add_library(tp_clock STATIC clock/transaction/shadow_tx.cu clock/actuator/mock_actuator.cpp
+    clock/reconcile/reconciler.cpp clock/receipt/receipt_manager.cpp)
+  target_link_libraries(tp_clock PUBLIC tp_abi tp_host)
+  foreach(target tp_frame_ring tp_retina tp_clock)
+    target_compile_options(${target} PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>
+      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+    set_target_properties(${target} PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  endforeach()
+  if(BUILD_TESTING)
+    foreach(name frame_ring clock)
+      add_executable(tp_m3_${name}_e2e tests/m3_${name}_e2e.cu)
+      target_link_libraries(tp_m3_${name}_e2e PRIVATE tp_${name})
+      add_test(NAME tp_m3_${name}_e2e COMMAND tp_m3_${name}_e2e)
+      set_tests_properties(tp_m3_${name}_e2e PROPERTIES RESOURCE_LOCK tp_gpu TIMEOUT 900)
+    endforeach()
+    if(TP_BUILD_OFFLINE)
+      add_test(NAME tp_m3_prepare COMMAND "${CMAKE_COMMAND}" -E env
+        "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/tests/prepare_m3_vit.py"
+        --model "${TP_MODEL_DIR}" --output "${PROJECT_BINARY_DIR}/gate3/m3_vit_golden.tpfixture")
+      set_tests_properties(tp_m3_prepare PROPERTIES FIXTURES_SETUP m3_goldens RESOURCE_LOCK tp_gpu TIMEOUT 1800)
+      add_executable(tp_m3_vit_e2e tests/m3_vit_e2e.cu)
+      target_link_libraries(tp_m3_vit_e2e PRIVATE tp_retina tp_fixture)
+      add_test(NAME tp_m3_vit_e2e COMMAND tp_m3_vit_e2e "${TP_MODEL_DIR}"
+        "${PROJECT_BINARY_DIR}/gate3/m3_vit_golden.tpfixture")
+      set_tests_properties(tp_m3_vit_e2e PROPERTIES FIXTURES_REQUIRED m3_goldens RESOURCE_LOCK tp_gpu TIMEOUT 1800)
+      add_executable(tp_m3_closed_loop_e2e tests/m3_closed_loop_e2e.cu)
+      target_link_libraries(tp_m3_closed_loop_e2e PRIVATE tp_retina tp_trunk tp_motor tp_clock tp_m1_allocation_audit)
+      add_test(NAME tp_m3_closed_loop_e2e COMMAND tp_m3_closed_loop_e2e "${TP_MODEL_DIR}"
+        "${PROJECT_BINARY_DIR}/gate2" "${PROJECT_SOURCE_DIR}/tests/data/m3_desktop.bgrx")
+      set_tests_properties(tp_m3_closed_loop_e2e PROPERTIES FIXTURES_REQUIRED m2_goldens RESOURCE_LOCK tp_gpu TIMEOUT 3600)
+      foreach(target tp_m3_vit_e2e tp_m3_closed_loop_e2e)
+        target_link_options(${target} PRIVATE -Wl,--wrap=cudaMalloc -Wl,--wrap=cudaFree)
+      endforeach()
+    endif()
+    foreach(target tp_m3_frame_ring_e2e tp_m3_clock_e2e tp_m3_vit_e2e tp_m3_closed_loop_e2e)
+      if(TARGET ${target})
+        target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+        set_target_properties(${target} PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+      endif()
+    endforeach()
+  endif()
+endif()
 include(cmake/VerifyRuntimeDAG.cmake)

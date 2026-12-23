@@ -120,7 +120,7 @@ int main(int argc,char** argv) {
         std::cout<<"frame_latency_ms average="<<std::accumulate(times.begin(),times.end(),0.0)/times.size()
                  <<" min="<<times.front()<<" p50="<<times[times.size()/2]<<" runs="<<runs<<'\n';
         require(all,"O2 failure");
-        std::cout<<"PASS: 27-layer ViT + 2x2 merger; six real-image O2 cases; exact positions; zero forward allocations\n";
+        std::cout<<"PASS: 27-layer ViT + 2x2 merger; six diagnostic-image O2 cases; exact positions; zero forward allocations\n";
         return 0;
     } catch(const std::exception& e) { std::cerr<<"FAIL: "<<e.what()<<'\n'; return 1; }
 }
