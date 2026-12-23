@@ -1,0 +1,32 @@
+#include "engine/session/report.hpp"
+#include <map>
+int main(int argc,char** argv) {
+    try {
+        using namespace tp; using namespace engine; using detail::check; using detail::require;
+        std::map<std::string,std::string> args;
+        for (int i=1;i<argc;++i) {
+            std::string key=argv[i]; if(key=="--info") args[key]="";
+            else { require(i+1<argc,"missing CLI value"); require(key=="--mode" || key=="--model" || key=="--lexicon" || key=="--tokenizer" || key=="--prompt" || key=="--frame","unknown CLI option"); args[key]=argv[++i]; }
+        }
+        if (args.contains("--info")) { print_runtime(EngineRuntime::inspect()); return 0; }
+        EngineConfig config; config.model_dir=args["--model"]; config.lexicon_path=args["--lexicon"]; config.tokenizer_path=args["--tokenizer"];
+        const auto mode=args["--mode"];
+        require(mode=="smoke" || mode=="replay-10k","usage: tp_engine --info | --mode smoke --model DIR --lexicon FILE --prompt U32 --frame BGRX | --mode replay-10k --lexicon FILE --tokenizer JSON");
+        config.recorded_replay_only=mode=="replay-10k"; config.enable_vision=!config.recorded_replay_only;
+        std::vector<abi::TokenId> prompt;
+        if (mode=="smoke") { prompt=read_binary<abi::TokenId>(args["--prompt"]); config.max_prompt_tokens=std::max(config.max_prompt_tokens,std::uint32_t(prompt.size())); }
+        if (tp_m1_audit_begin && tp_m1_audit_end) audit_positive_control();
+        EngineRuntime runtime(config); Session session(runtime,mode=="smoke"?SessionMode::StatelessWindow:SessionMode::PersistentTape);
+        clock::MockActuator actuator;
+        if (mode=="smoke") {
+            auto raw=read_binary<unsigned char>(args["--frame"]);
+            auto first=std::find(prompt.begin(),prompt.end(),248056u); StepTelemetry out;
+            check(session.step_multimodal(raw,prompt,unsigned(first-prompt.begin()),actuator,out)); print_step(out);
+        } else {
+            motor::MotorLexicon lex; check(lex.load(config.lexicon_path.string())); check(lex.load_tokenizer(config.tokenizer_path.string()));
+            motor::DecodedAction action; action.packet.dx=10; std::vector<abi::TokenId> tokens; check(motor::encode(action,lex,tokens));
+            replay_10k(session,tokens,actuator);
+        }
+        return 0;
+    } catch (const std::exception& e) { std::cerr<<"FAIL: "<<e.what()<<'\n'; return 1; }
+}
