@@ -1,0 +1,111 @@
+#include "engine/bootstrap/runtime_internal.hpp"
+#include "arena/residency/solver.hpp"
+#include "core/host/device_probe.hpp"
+#include <algorithm>
+#include <atomic>
+#include <unistd.h>
+
+namespace tp::engine {
+using namespace detail;
+RuntimeTelemetry EngineRuntime::inspect(const EngineConfig& config) {
+    RuntimeTelemetry t;
+    check(host::probe_device(0,t.device));
+    arena::SolverOptions options; options.headroom_bytes=config.headroom_bytes;
+    check(arena::solve_target_profile(t.device,options,t.profile));
+    // The checkpoint loader implements CompactOnly; never claim another policy.
+    if (config.residency_override)
+        require(*config.residency_override==abi::ResidencyPolicy::CompactOnly,"checkpoint loader supports CompactOnly only");
+    t.profile.residency=abi::ResidencyPolicy::CompactOnly;
+    if (config.tape_capacity) {
+        require(config.tape_capacity<=t.profile.max_tape_len,"tape capacity exceeds solved capacity");
+        t.profile.max_tape_len=config.tape_capacity;
+    }
+    arena::MemoryPlan plan; check(arena::build_memory_plan(t.profile,plan));
+    check(arena::validate_memory_plan(plan)); t.memory_plan_bytes=plan.arena_bytes;
+    t.recorded_replay_only=config.recorded_replay_only;
+    return t;
+}
+void EngineRuntime::Impl::reset_window() {
+    recorded_state=false;
+    auto meta=tx.canonical_frontier();
+    meta.tape_pos=0; meta.rope={}; meta.grammar_state=0;
+    for (auto& b:bank_memory) check(cudaMemset(b.p,0,b.storage.size()));
+    check(tx.initialize(geometry,banks[0],banks[1],meta));
+}
+void EngineRuntime::Impl::forward_token(abi::TokenId token) {
+    ids.upload(&token,1);
+    auto& f=tx.shadow_frontier();
+    const std::int32_t pos=std::int32_t(f.tape_pos+f.rope.position_delta);
+    positions[0].upload(&pos,1);
+    check(trunk.forward(ids.p,nullptr,1,{addr(positions[0].p),addr(positions[0].p),addr(positions[0].p),1,0},tape,f,output.p));
+}
+EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<Impl>()) {
+    auto& r=*impl_; r.config=config; r.telemetry=inspect(config); auto& t=r.telemetry;
+    require(config.max_prompt_tokens>0 && config.max_prompt_tokens<=t.profile.max_tape_len,"invalid prompt capacity");
+    require(!config.lexicon_path.empty(),"lexicon path required");
+    const auto tokenizer=config.tokenizer_path.empty()?config.model_dir/"tokenizer.json":config.tokenizer_path;
+    check(r.lexicon.load(config.lexicon_path.string())); check(r.lexicon.load_tokenizer(tokenizer.string()));
+    t.lexicon_weight_bytes=r.lexicon.weights.size()*2;
+    if (!config.recorded_replay_only) {
+        require(!config.model_dir.empty(),"model directory required");
+        if (config.enable_vision) { r.visual_weights.load(config.model_dir); t.visual_weight_bytes=r.visual_weights.weight_bytes(); }
+        r.checkpoint.load(config.model_dir,t.profile.residency); t.language_weight_bytes=r.checkpoint.weight_bytes();
+    }
+    const auto cap=t.profile.max_tape_len;
+    r.keys.allocate(std::size_t(cap)*8192); r.values.allocate(std::size_t(cap)*8192);
+    r.key_scales.allocate(std::size_t(cap)*32); r.value_scales.allocate(std::size_t(cap)*32);
+    r.tape=cortex::tape::make_tape_view(r.keys.p,r.values.p,r.key_scales.p,r.value_scales.p,cap);
+    t.tape_bytes=std::uint64_t(cap)*16512;
+    const auto bank_bytes=r.geometry.recurrent_bytes+r.geometry.conv_bytes+r.geometry.last_hidden_bytes;
+    for (unsigned i=0;i<2;++i) {
+        r.bank_memory[i].allocate(bank_bytes); auto* p=r.bank_memory[i].p;
+        r.banks[i]={addr(p),addr(p+r.geometry.recurrent_bytes),addr(p+r.geometry.recurrent_bytes+r.geometry.conv_bytes),0};
+    }
+    t.frontier_bytes=2*bank_bytes;
+    static std::atomic<unsigned> serial{0};
+    retina::ShmConfig shm; shm.name="/tp_engine_"+std::to_string(getpid())+"_"+std::to_string(serial++);
+    shm.slot_count=t.profile.frame_ring_slots; check(r.shm.init(shm)); check(r.ring.init(r.shm));
+    t.shm_bytes=r.shm.slot_stride()*r.shm.slot_count();
+    r.recorded_frame.resize(1280*720*4); r.host_positions.resize(config.max_prompt_tokens);
+    r.reset_window();
+    if (!config.recorded_replay_only) {
+        r.ids.allocate(config.max_prompt_tokens); r.mask.allocate(16); r.result.allocate(1);
+        for (auto& p:r.positions) p.allocate(config.max_prompt_tokens);
+        r.embedding.allocate(std::size_t(config.max_prompt_tokens)*4096); r.output.allocate(std::size_t(config.max_prompt_tokens)*4096);
+        r.trunk.initialize(r.checkpoint.weights(),int(config.max_prompt_tokens),cortex::trunk::fp8_tape_attention);
+        check(r.head.initialize(r.lexicon,1));
+        if (config.enable_vision) {
+            check(retina::compute_vit_grid(1280,720,r.grid));
+            r.pixels.allocate(1280*720*4); r.patches.allocate(r.grid.elements());
+            r.visual_hidden.allocate(3520*1152); r.visual_embedding.allocate(880*4096);
+            r.vit.initialize(r.visual_weights.weights()); r.merger.initialize(r.visual_weights.weights());
+            check(cudaMemset(r.patches.p,0,r.patches.storage.size()));
+            check(r.vit.forward(r.patches.p,r.visual_hidden.p));
+            abi::VisualTokenPlan v{}; abi::PositionPlan p{};
+            check(r.merger.forward(r.visual_hidden.p,r.visual_embedding.p,v,p));
+        }
+        check(cudaMemset(r.embedding.p,0,r.embedding.storage.size()));
+        for (std::uint32_t i=0;i<config.max_prompt_tokens;++i) r.host_positions[i]=int(i);
+        for (auto& p:r.positions) p.upload(r.host_positions.data(),config.max_prompt_tokens);
+        check(r.tx.begin_transaction(nullptr));
+        check(r.trunk.forward(nullptr,r.embedding.p,int(config.max_prompt_tokens),
+            {addr(r.positions[0].p),addr(r.positions[1].p),addr(r.positions[2].p),config.max_prompt_tokens,0},r.tape,r.tx.shadow_frontier(),r.output.p));
+        if (config.max_prompt_tokens<cap) r.forward_token(248077);
+        check(r.head.execute(reinterpret_cast<__nv_bfloat16*>(r.tx.shadow_frontier().last_hidden),1,nullptr,r.result.p,nullptr,nullptr));
+        check(cudaDeviceSynchronize()); check(r.tx.abort_transaction()); r.reset_window();
+        t.scratch_bytes=r.trunk.workspace_bytes()+r.vit.workspace_bytes()+r.merger.workspace_bytes()+r.head.gpu_scratch_bytes()+512*4;
+        t.scratch_bytes+=r.ids.storage.size()+r.mask.storage.size()+r.result.storage.size()+r.embedding.storage.size()+r.output.storage.size();
+        for (auto& p:r.positions) t.scratch_bytes+=p.storage.size();
+        t.scratch_bytes+=r.pixels.storage.size()+r.patches.storage.size()+r.visual_hidden.storage.size()+r.visual_embedding.storage.size();
+    }
+    t.allocated_bytes=t.tape_bytes+t.frontier_bytes+(config.recorded_replay_only?0:t.lexicon_weight_bytes)+t.scratch_bytes+r.visual_weights.allocation_bytes()+r.checkpoint.allocation_bytes();
+    // Existing module owners allocate their static workspaces at boot; do not
+    // allocate a second unused Arena image over those same resident payloads.
+    require(t.allocated_bytes<=t.memory_plan_bytes,"module allocations exceed validated MemoryPlan");
+    check(cudaDeviceSynchronize()); std::size_t free{},total{}; check(cudaMemGetInfo(&free,&total));
+    const auto reserve=config.headroom_bytes?config.headroom_bytes:t.device.usable_vram_bytes/100*9;
+    require(free>=reserve,"boot violates device headroom"); t.free_bytes_at_seal=free; t.sealed=true;
+}
+EngineRuntime::~EngineRuntime() = default;
+const RuntimeTelemetry& EngineRuntime::telemetry() const { return impl_->telemetry; }
+}
