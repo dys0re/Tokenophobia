@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """Export M1-A real checkpoint artifacts; no CUDA or model construction.
 
-Run oracle/export_goldens.py and forge pack-lexicon first. This script validates
-that compact rows are byte-identical to their source and streams the full head.
+Generates the lexicon, validates byte-identical compact rows and streams the
+full head. CTest supplies the already generated Oracle fixture directory.
 """
 import argparse
 import hashlib
 import json
 from pathlib import Path
 import sys
+import shutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from forge import DEFAULT_MODEL
 from forge.inspect.model_catalog import ModelCatalog
-from forge.pack.lexicon import read_lexicon
+from forge.pack.lexicon import build_lexicon, write_lexicon, read_lexicon
 from forge.pack.nvfp4 import read_nvfp4
 
 
@@ -21,11 +22,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', default=DEFAULT_MODEL)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument("--oracle", type=Path)
     args = parser.parse_args()
     out = args.output
     out.mkdir(parents=True, exist_ok=True)
     catalog = ModelCatalog(args.model)
+    write_lexicon(out / 'compact.tplexicon', build_lexicon(catalog))
     lexicon = read_lexicon(out / 'compact.tplexicon')
+    if args.oracle:
+        shutil.copyfile(args.oracle / 'trap_nvfp4.tpfixture', out / 'trap_nvfp4.tpfixture')
     lexicon.weights.tofile(out / 'compact.bf16')
     lexicon.local_to_global.tofile(out / 'token_ids.u32')
     record = catalog.tensors['lm_head.weight']

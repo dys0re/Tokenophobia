@@ -63,3 +63,59 @@ if(TP_BUILD_OFFLINE)
   endif()
   add_subdirectory(oracle/fixture)
 endif()
+
+# Phase 1 runtime DAG: scan -> gdn -> ops; attention/readout -> ops.
+# Offline fixture readers are linked only into test executables.
+if(TP_PHASE GREATER_EQUAL 1)
+  add_subdirectory(cortex/ops)
+  add_library(tp_attention STATIC cortex/attention/full_attention.cu)
+  target_link_libraries(tp_attention PUBLIC tp_ops CUDA::cublas)
+  add_library(tp_gdn STATIC cortex/gdn/gdn_ops.cu)
+  target_link_libraries(tp_gdn PUBLIC tp_ops)
+  add_library(tp_scan STATIC cortex/scan/gdn_scan.cu)
+  target_link_libraries(tp_scan PUBLIC tp_gdn)
+  add_library(tp_compact_head STATIC motor/readout/compact_head.cu)
+  target_link_libraries(tp_compact_head PUBLIC tp_ops)
+  foreach(target tp_attention tp_gdn tp_scan tp_compact_head)
+    target_compile_options(${target} PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>
+      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+    set_target_properties(${target} PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  endforeach()
+  if(BUILD_TESTING AND TP_BUILD_OFFLINE)
+    add_test(NAME tp_m1_prepare COMMAND "${CMAKE_COMMAND}" -E env
+      "CUDA_VISIBLE_DEVICES=" "PYTHONDONTWRITEBYTECODE=1"
+      "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/prepare_m1a.py"
+      --model "${TP_MODEL_DIR}" --output "${PROJECT_BINARY_DIR}/gate1"
+      --oracle "${PROJECT_BINARY_DIR}/gate0/oracle")
+    set_tests_properties(tp_m1_prepare PROPERTIES
+      FIXTURES_REQUIRED oracle_goldens FIXTURES_SETUP m1_goldens TIMEOUT 300)
+    add_library(tp_m1_allocation_audit SHARED tests/m1_allocation_audit.cpp)
+    target_link_libraries(tp_m1_allocation_audit PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+    target_compile_options(tp_m1_allocation_audit PRIVATE -Wall -Wextra -Wpedantic)
+    foreach(name m1_gemm_e2e m1_attn_e2e m1_gdn_e2e bench_compact_head)
+      add_executable(tp_${name} tests/${name}.cu)
+      target_link_libraries(tp_${name} PRIVATE tp_fixture)
+      target_compile_options(tp_${name} PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>
+        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+      set_target_properties(tp_${name} PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+      if(name STREQUAL "m1_attn_e2e" OR name STREQUAL "m1_gdn_e2e")
+        add_test(NAME tp_${name} COMMAND tp_${name} "${PROJECT_BINARY_DIR}/gate0/oracle")
+        set_tests_properties(tp_${name} PROPERTIES FIXTURES_REQUIRED oracle_goldens)
+      else()
+        add_test(NAME tp_${name} COMMAND tp_${name} "${PROJECT_BINARY_DIR}/gate1")
+        set_tests_properties(tp_${name} PROPERTIES FIXTURES_REQUIRED m1_goldens)
+        target_link_libraries(tp_${name} PRIVATE tp_m1_allocation_audit)
+      endif()
+      # Serialize GPU workloads even under ctest -j, including benchmark timing.
+      set_tests_properties(tp_${name} PROPERTIES RESOURCE_LOCK tp_gpu TIMEOUT 600)
+    endforeach()
+    target_link_libraries(tp_m1_gemm_e2e PRIVATE tp_ops CUDA::cublas)
+    target_link_libraries(tp_m1_attn_e2e PRIVATE tp_attention)
+    target_link_libraries(tp_m1_gdn_e2e PRIVATE tp_scan)
+    target_link_libraries(tp_bench_compact_head PRIVATE tp_compact_head)
+    set_tests_properties(tp_device_probe_test tp_arena_smoke tp_forge_arena_e2e
+      PROPERTIES RESOURCE_LOCK tp_gpu)
+  endif()
+endif()

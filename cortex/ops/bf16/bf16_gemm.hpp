@@ -1,6 +1,7 @@
 #pragma once
 #include "core/abi/device_spec.hpp"
 #include "core/host/status.hpp"
+#include <cstddef>
 #include <cuda_bf16.h>
 #include <cublasLt.h>
 
