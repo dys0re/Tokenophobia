@@ -1,0 +1,9 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {"name": "native", "generator": "Ninja", "binaryDir": "${sourceDir}/build/native", "cacheVariables": {"CMAKE_BUILD_TYPE": "Debug", "CMAKE_CUDA_ARCHITECTURES": "native"}},
+    {"name": "portable-multiarch", "generator": "Ninja", "binaryDir": "${sourceDir}/build/portable-multiarch", "cacheVariables": {"CMAKE_BUILD_TYPE": "Release", "CMAKE_CUDA_ARCHITECTURES": "80;89;90;100;120"}}
+  ],
+  "buildPresets": [{"name": "native", "configurePreset": "native"}, {"name": "portable-multiarch", "configurePreset": "portable-multiarch"}],
+  "testPresets": [{"name": "native", "configurePreset": "native", "output": {"outputOnFailure": true}}]
+}
