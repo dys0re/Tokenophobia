@@ -12,11 +12,12 @@ namespace tp::cortex::trunk {
 namespace {
 using B=__nv_bfloat16;
 using host::Status;
+constexpr std::size_t tile_bytes=32u<<20;
 struct Workspace {
     B *hidden, *next, *nx, *projection, *qkv, *z, *a, *b, *gate, *up;
     B *q, *k, *v, *context, *gated;
     float *fqkv, *conv, *fz, *fa, *fb, *core, *fgated, *tail, *gate_weights;
-    void *scan, *blas;
+    void *scan, *blas, *tile;
     std::size_t scan_bytes{}, bytes{};
     Workspace(void* base,int t) {
         std::size_t offset=0;
@@ -30,9 +31,9 @@ struct Workspace {
         qkv=bf(8192); z=bf(4096); a=bf(32); b=bf(32); gate=bf(12288); up=bf(12288);
         q=bf(4096); k=bf(1024); v=bf(1024); context=bf(4096); gated=bf(4096);
         fqkv=fp(8192); conv=fp(8192); fz=fp(4096); fa=fp(32); fb=fp(32); core=fp(4096); fgated=fp(4096);
-        tail=static_cast<float*>(take(3*8192*4)); gate_weights=static_cast<float*>(take(64*4));
+        tail=static_cast<float*>(take(3*8192*4)); gate_weights=static_cast<float*>(take(24*64*4));
         scan_bytes=scan::workspace_bytes({t,16,32,128,128,8192,8192,8192});
-        scan=take(scan_bytes); blas=take(4<<20); bytes=offset;
+        scan=take(scan_bytes); blas=take(4<<20); tile=take(t>8 ? tile_bytes : 0); bytes=offset;
     }
 };
 unsigned blocks(std::size_t n) { return unsigned(std::min<std::size_t>((n+255)/256,65535)); }
@@ -40,22 +41,9 @@ template<class To,class From> __global__ void convert(const From* x,To* y,std::s
     for (std::size_t i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=std::size_t(gridDim.x)*blockDim.x)
         y[i]=To(float(x[i]));
 }
-__global__ void round_bf16(float* x,std::size_t n) {
-    for (std::size_t i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=std::size_t(gridDim.x)*blockDim.x)
-        x[i]=__bfloat162float(__float2bfloat16_rn(x[i]));
-}
 __global__ void residual(const B* x,const B* p,B* y,std::size_t n) {
     for (std::size_t i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=std::size_t(gridDim.x)*blockDim.x)
         y[i]=__float2bfloat16_rn(__bfloat162float(x[i])+__bfloat162float(p[i]));
-}
-Status nv(ops::Nvfp4Weight w,const B* x,B* y,int t,cudaStream_t s) {
-    // The portable small-M kernel also handles arbitrary prefill lengths in
-    // bounded batches, without dequantized weight residency or plan allocation.
-    for (int start=0;start<t;start+=8) {
-        auto st=ops::nvfp4_gemv_decode(w,x+std::size_t(start)*w.k,y+std::size_t(start)*w.n,std::min(8,t-start),s);
-        if (!st) return st;
-    }
-    return {};
 }
 Status invalid(const char* s) { return {host::StatusCode::kInvalidArgument,s}; }
 void check(cudaError_t e) { if (e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
@@ -92,6 +80,7 @@ Status fp8_tape_attention(const abi::TapeView& view,unsigned layer,
 }
 CortexTrunk::~CortexTrunk() { free(); }
 void CortexTrunk::free() noexcept {
+    buckets_.clear();
     if (blas_) cublasDestroy(blas_);
     if (workspace_) cudaFree(workspace_);
     attention_context_={};
@@ -128,7 +117,33 @@ void CortexTrunk::initialize(const TrunkWeights& w,int max_seq_len,KVAttention a
                 if (!status) throw std::runtime_error(status.message());
             }
         }
-        check(cudaDeviceSynchronize());
+        for (int l=0;l<32;++l) if (l%4!=3) {
+            auto gates=ws.gate_weights+(l-l/4)*64;
+            convert<<<1,32>>>(w.layers[l].A_log,gates,std::size_t(32));
+            convert<<<1,32>>>(w.layers[l].dt_bias,gates+32,std::size_t(32));
+        }
+        check(cudaGetLastError());
+        if (max_seq_len>8) {
+            abi::TargetProfile profile{};
+            profile.workspace_bytes=tile_bytes;
+            check(cudaMemset(ws.gate,0,std::size_t(max_seq_len)*12288*2));
+            check(cudaMemset(ws.gated,0,std::size_t(max_seq_len)*4096*2));
+            const auto& layer=w.layers[0];
+            for (int rows=16;;rows*=2) {
+                auto& bucket=*buckets_.emplace_back(std::make_unique<PrefillBucket>());
+                bucket.rows=std::min(rows,max_seq_len);
+                auto prepare=[&](ops::Nvfp4PrefillPlan& plan,ops::Nvfp4Weight weight,B* x,B* y) {
+                    auto st=plan.prepare(attention_context_.device,profile,weight,bucket.rows,x,y,ws.tile,tile_bytes);
+                    if (!st) throw std::runtime_error(st.message());
+                };
+                prepare(bucket.qkv,layer.qkv,ws.nx,ws.qkv);
+                prepare(bucket.square,layer.z,ws.nx,ws.z);
+                prepare(bucket.down,layer.down,ws.gate,ws.projection);
+                prepare(bucket.expand,layer.gate,ws.nx,ws.up);
+                if (rows>=max_seq_len) break;
+            }
+        }
+        check(cudaStreamSynchronize(nullptr));
     } catch (...) { free(); throw; }
 }
 #define TP_TRY(expr) do { auto tp_status=(expr); if (!tp_status) return tp_status; } while (false)
@@ -152,6 +167,19 @@ Status CortexTrunk::forward(const std::uint32_t* ids,const B* embedding,int t,
     auto linear=[&](const B* x,const B* w,B* out,int in,int width) {
         return dense(blas_,x,w,out,t,in,width);
     };
+    // All projection buffers have max_seq_len rows. Only independent GEMM
+    // rows are padded. Convolution, scan, tape and Frontier see exactly t.
+    const PrefillBucket* bucket=nullptr;
+    if (t>8) {
+        for (auto& b:buckets_) if (b->rows>=t) { bucket=b.get(); break; }
+        if (!bucket) return invalid("missing trunk prefill bucket");
+    }
+    auto nv=[&](ops::Nvfp4Weight w,const B* x,B* y) {
+        if (!bucket) return ops::nvfp4_gemv_decode(w,x,y,t,s);
+        const auto& plan=w.k==12288 ? bucket->down : w.n==12288 ? bucket->expand :
+                         w.n==8192 ? bucket->qkv : bucket->square;
+        return plan.run(w,x,y,s);
+    };
     for (int l=0;l<32;++l) {
         const auto& w=weights_.layers[l];
         TP_TRY(norm(hidden,w.input_norm,ws.nx,t,4096));
@@ -169,31 +197,29 @@ Status CortexTrunk::forward(const std::uint32_t* ids,const B* embedding,int t,
             const auto g=std::size_t(l-l/4);
             auto state=reinterpret_cast<float*>(f.recurrent)+g*32*128*128;
             auto tail=reinterpret_cast<B*>(f.convolution)+g*3*8192;
-            TP_TRY(nv(w.qkv,ws.nx,ws.qkv,t,s)); TP_TRY(nv(w.z,ws.nx,ws.z,t,s));
+            TP_TRY(nv(w.qkv,ws.nx,ws.qkv)); TP_TRY(nv(w.z,ws.nx,ws.z));
             TP_TRY(linear(ws.nx,w.a,ws.a,4096,32)); TP_TRY(linear(ws.nx,w.b,ws.b,4096,32));
             convert<<<blocks(std::size_t(t)*8192),256,0,s>>>(ws.qkv,ws.fqkv,std::size_t(t)*8192);
             convert<<<blocks(n),256,0,s>>>(ws.z,ws.fz,n);
             convert<<<blocks(std::size_t(t)*32),256,0,s>>>(ws.a,ws.fa,std::size_t(t)*32);
             convert<<<blocks(std::size_t(t)*32),256,0,s>>>(ws.b,ws.fb,std::size_t(t)*32);
             convert<<<96,256,0,s>>>(tail,ws.tail,std::size_t(3)*8192);
-            convert<<<1,32,0,s>>>(w.A_log,ws.gate_weights,std::size_t(32));
-            convert<<<1,32,0,s>>>(w.dt_bias,ws.gate_weights+32,std::size_t(32));
-            TP_TRY(gdn::causal_conv1d(ws.fqkv,{w.conv,gdn::WeightType::BF16},ws.tail,ws.conv,ws.tail,t,8192,true,s));
+            const auto gates=ws.gate_weights+g*64;
+            TP_TRY(gdn::causal_conv1d_bf16_boundary(ws.fqkv,{w.conv,gdn::WeightType::BF16},ws.tail,ws.conv,ws.tail,t,8192,true,s));
             convert<<<96,256,0,s>>>(ws.tail,tail,std::size_t(3)*8192);
-            round_bf16<<<blocks(std::size_t(t)*8192),256,0,s>>>(ws.conv,std::size_t(t)*8192);
             gdn::Sequence seq{{t,16,32,128,128,8192,8192,8192},ws.conv,ws.conv+2048,ws.conv+4096,
-                              ws.fa,ws.fb,ws.gate_weights,ws.gate_weights+32,state};
-            if (t==1) TP_TRY(gdn::sequential(seq,ws.core,state,ws.scan,ws.scan_bytes,{},s));
+                              ws.fa,ws.fb,gates,gates+32,state};
+            if (t<=8) TP_TRY(gdn::sequential(seq,ws.core,state,ws.scan,ws.scan_bytes,{},s));
             else TP_TRY(scan::chunkwise(seq,ws.core,state,ws.scan,ws.scan_bytes,32,{},s));
             TP_TRY(gdn::gated_rmsnorm(ws.core,ws.fz,{w.gated_norm,gdn::WeightType::BF16},ws.fgated,t*32,128,1e-6f,s));
             convert<<<blocks(n),256,0,s>>>(ws.fgated,ws.gated,n);
-            TP_TRY(nv(w.out,ws.gated,ws.projection,t,s));
+            TP_TRY(nv(w.out,ws.gated,ws.projection));
         }
         residual<<<blocks(n),256,0,s>>>(hidden,ws.projection,next,n);
         TP_TRY(norm(next,w.post_norm,ws.nx,t,4096));
-        TP_TRY(nv(w.gate,ws.nx,ws.gate,t,s)); TP_TRY(nv(w.up,ws.nx,ws.up,t,s));
+        TP_TRY(nv(w.gate,ws.nx,ws.gate)); TP_TRY(nv(w.up,ws.nx,ws.up));
         TP_TRY(norm::swiglu_bf16(ws.gate,ws.up,ws.gate,std::size_t(t)*12288,s));
-        TP_TRY(nv(w.down,ws.gate,ws.projection,t,s));
+        TP_TRY(nv(w.down,ws.gate,ws.projection));
         residual<<<blocks(n),256,0,s>>>(next,ws.projection,hidden,n);
         TP_TRY(Status::cuda(cudaGetLastError(),"trunk layer"));
     }

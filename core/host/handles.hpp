@@ -26,7 +26,7 @@ public:
     CudaEvent& operator=(const CudaEvent&) = delete;
     CudaEvent(CudaEvent&& other) noexcept : value_(std::exchange(other.value_, nullptr)) {}
     CudaEvent& operator=(CudaEvent&& other) noexcept { if (this != &other) { CudaEvent tmp(std::move(other)); std::swap(value_, tmp.value_); } return *this; }
-    Status create() { if (value_) return {StatusCode::kInvalidState, "event already created"}; return Status::cuda(cudaEventCreateWithFlags(&value_, cudaEventDisableTiming), "cudaEventCreateWithFlags"); }
+    Status create(unsigned flags=cudaEventDisableTiming) { if (value_) return {StatusCode::kInvalidState, "event already created"}; return Status::cuda(cudaEventCreateWithFlags(&value_, flags), "cudaEventCreateWithFlags"); }
     cudaEvent_t get() const { return value_; }
 private:
     cudaEvent_t value_ = nullptr;

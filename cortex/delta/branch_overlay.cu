@@ -5,7 +5,7 @@ namespace tp::cortex::delta {
 namespace {
 __device__ const tp::abi::DeltaNode* nodes(tp::abi::DeltaJournalView j) { return reinterpret_cast<const tp::abi::DeltaNode*>(j.nodes); }
 __device__ unsigned chain_node(tp::abi::DeltaJournalView j,unsigned leaf,unsigned depth) {
-    unsigned n=leaf,steps=0;
+    unsigned n=leaf; [[maybe_unused]] unsigned steps=0;
     while(nodes(j)[n].depth>depth) {
         unsigned p=nodes(j)[n].parent; assert(p<n && ++steps<=j.max_depth); n=p;
     }

@@ -3,6 +3,8 @@
 #include "core/abi/state.hpp"
 #include "cortex/tape/fp8_tape.hpp"
 #include <cublas_v2.h>
+#include <memory>
+#include <vector>
 
 namespace tp::cortex::trunk {
 // Cache adapter appends K/V at past and writes causal attention context.
@@ -44,6 +46,11 @@ public:
         int tokens, const abi::PositionPlan&, const abi::TapeView&,
         abi::FrontierView&, __nv_bfloat16* output, cudaStream_t = nullptr);
 private:
+    struct PrefillBucket {
+        int rows{};
+        ops::Nvfp4PrefillPlan qkv, square, expand, down;
+    };
+    std::vector<std::unique_ptr<PrefillBucket>> buckets_;
     TrunkWeights weights_{};
     void* workspace_{};
     std::size_t workspace_bytes_{};

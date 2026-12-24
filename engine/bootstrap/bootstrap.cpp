@@ -29,20 +29,23 @@ void EngineRuntime::Impl::reset_window() {
     recorded_state=false;
     auto meta=tx.canonical_frontier();
     meta.tape_pos=0; meta.rope={}; meta.grammar_state=0;
-    for (auto& b:bank_memory) check(cudaMemset(b.p,0,b.storage.size()));
+    for (auto& b:bank_memory) check(cudaMemsetAsync(b.p,0,b.storage.size(),pipeline.compute_stream()));
     check(tx.initialize(geometry,banks[0],banks[1],meta));
-    check(cudaDeviceSynchronize());
 }
 void EngineRuntime::Impl::forward_tokens(std::span<const abi::TokenId> tokens,abi::FrontierView& f) {
     require(!tokens.empty() && tokens.size()<=config.max_prompt_tokens,"forward token capacity");
     const auto stream=pipeline.compute_stream();
-    check(cudaMemcpyAsync(ids.p,tokens.data(),tokens.size_bytes(),cudaMemcpyHostToDevice,stream));
-    for (std::size_t i=0;i<tokens.size();++i) host_positions[i]=std::int32_t(f.tape_pos+f.rope.position_delta+i);
-    check(cudaMemcpyAsync(positions[0].p,host_positions.data(),tokens.size()*4,cudaMemcpyHostToDevice,stream));
+    // Keep sources alive until egress, including partial-accept replay.
+    require(staged+tokens.size()<=staging_rows,"decode staging exhausted");
+    auto src=static_cast<abi::TokenId*>(staging.data())+staged;
+    auto pos=reinterpret_cast<std::int32_t*>(src+staging_rows);
+    staged+=tokens.size();
+    std::copy(tokens.begin(),tokens.end(),src);
+    for (std::size_t i=0;i<tokens.size();++i) pos[i]=std::int32_t(f.tape_pos+f.rope.position_delta+i);
+    check(cudaMemcpyAsync(ids.p,src,tokens.size_bytes(),cudaMemcpyHostToDevice,stream));
+    check(cudaMemcpyAsync(positions[0].p,pos,tokens.size()*4,cudaMemcpyHostToDevice,stream));
     check(trunk.forward(ids.p,nullptr,int(tokens.size()),
         {addr(positions[0].p),addr(positions[0].p),addr(positions[0].p),unsigned(tokens.size()),0},tape,f,output.p,stream));
-    // The caller may reuse token/position staging storage when this returns.
-    check(cudaStreamSynchronize(stream));
 }
 void EngineRuntime::Impl::forward_token(abi::TokenId token) {
     forward_tokens(std::span(&token,1),tx.shadow_frontier());
@@ -88,6 +91,8 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
     r.recorded_frame.resize(1280*720*4); r.host_positions.resize(config.max_prompt_tokens);
     r.reset_window();
     if (!config.recorded_replay_only) {
+        for (auto& event:r.stages) check(event.create(cudaEventDefault));
+        check(r.staging.allocate(Impl::staging_rows*(sizeof(abi::TokenId)+sizeof(std::int32_t))));
         r.ids.allocate(config.max_prompt_tokens); r.mask.allocate(16); r.result.allocate(1);
         for (auto& p:r.positions) p.allocate(config.max_prompt_tokens);
         r.embedding.allocate(std::size_t(config.max_prompt_tokens)*4096); r.output.allocate(std::size_t(config.max_prompt_tokens)*4096);
@@ -112,10 +117,12 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
         check(cudaMemset(r.embedding.p,0,r.embedding.storage.size()));
         for (std::uint32_t i=0;i<config.max_prompt_tokens;++i) r.host_positions[i]=int(i);
         for (auto& p:r.positions) p.upload(r.host_positions.data(),config.max_prompt_tokens);
-        check(r.tx.begin_transaction(nullptr));
+        // Finish default-stream uploads before switching to nonblocking compute.
+        check(cudaStreamSynchronize(nullptr));
+        const auto compute=r.pipeline.compute_stream();
+        check(r.tx.begin_transaction(compute));
         check(r.trunk.forward(nullptr,r.embedding.p,int(config.max_prompt_tokens),
-            {addr(r.positions[0].p),addr(r.positions[1].p),addr(r.positions[2].p),config.max_prompt_tokens,0},r.tape,r.tx.shadow_frontier(),r.output.p));
-        check(cudaDeviceSynchronize());
+            {addr(r.positions[0].p),addr(r.positions[1].p),addr(r.positions[2].p),config.max_prompt_tokens,0},r.tape,r.tx.shadow_frontier(),r.output.p,compute));
         const auto warm_count=std::min({8u,config.max_prompt_tokens,cap-config.max_prompt_tokens});
         if (warm_count) {
             const std::array<abi::TokenId,8> warm{248079,248079,248079,248079,248079,248079,248079,248078};
@@ -125,8 +132,7 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
                 r.forward_tokens(std::span(warm.data(),n),r.tx.shadow_frontier());
             }
         }
-        check(r.head.execute(reinterpret_cast<__nv_bfloat16*>(r.tx.shadow_frontier().last_hidden),1,nullptr,r.result.p,nullptr,nullptr));
-        check(cudaDeviceSynchronize());
+        check(r.head.execute(reinterpret_cast<__nv_bfloat16*>(r.tx.shadow_frontier().last_hidden),1,nullptr,r.result.p,nullptr,compute));
         if (config.enable_suffix_burst) {
             std::array<abi::TokenId,8> candidates{}; candidates.fill(248079);
             std::array<std::uint32_t,8*16> masks{}; masks.fill(~0u);
@@ -148,7 +154,7 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
     // Existing module owners allocate their static workspaces at boot; do not
     // allocate a second unused Arena image over those same resident payloads.
     require(t.allocated_bytes<=t.memory_plan_bytes,"module allocations exceed validated MemoryPlan");
-    check(cudaDeviceSynchronize()); std::size_t free{},total{}; check(cudaMemGetInfo(&free,&total));
+    check(cudaStreamSynchronize(r.pipeline.compute_stream())); std::size_t free{},total{}; check(cudaMemGetInfo(&free,&total));
     const auto reserve=config.headroom_bytes?config.headroom_bytes:t.device.usable_vram_bytes/100*9;
     require(free>=reserve,"boot violates device headroom"); t.free_bytes_at_seal=free; t.sealed=true;
 }

@@ -32,13 +32,17 @@ cmake --preset native \
 cmake --build --preset native --clean-first -j 4
 ctest --test-dir build/native --output-on-failure
 
-cmake --preset portable-multiarch \
-  -DCMAKE_CXX_COMPILER=g++-15 -DCMAKE_CUDA_HOST_COMPILER=g++-15
+cmake --preset native-perf
+cmake --build --preset native-perf --clean-first -j 4
+ctest --test-dir build/native-perf --output-on-failure
+
+cmake --preset portable-multiarch
 cmake --build --preset portable-multiarch -j 4
 ```
 
-Both presets select `TP_PHASE=4`. `-DTP_PHASE=0`, `1`, `2`, or `3` retains the
-earlier build stages. `-DTP_BUILD_OFFLINE=OFF` omits checkpoint fixture tests;
+All three presets select `TP_PHASE=4`. `-DTP_PHASE=0`, `1`, `2`, or `3` retains the
+earlier build stages. `native-perf` uses Release and inherits the native offline defaults.
+`-DTP_BUILD_OFFLINE=OFF` omits checkpoint fixture tests and
 the portable preset defaults to this. Portable targets compile for
 `80;89;90;100;120`; this is not execution validation on five GPU generations.
 CTest generates fixtures in `build/` and serializes GPU tests with `tp_gpu`.
@@ -54,16 +58,40 @@ Some older Python regression tests still use the recorded local checkpoint paths
 | [M3](M3_VERIFICATION.md) | ViT, frame ring, transactions, recorded desktop closed loop | 22/22 |
 | [M4](M4_VERIFICATION.md) | Suffix burst, graph/pipeline checks, 10,000-step control replay | 27/27 |
 | [M5](M5_VERIFICATION.md) | Delta ablation, local islands, three extension contracts | 31/31 |
+| [M6](M6_VERIFICATION.md) | Production projection, sequence and vision engines, warmed Product-923 | 34/34 |
 
-The M5 integration rerun passed all **31 CTests in 506.01 seconds**, with zero
-warnings/errors in native and five-architecture builds.
+## Product-923 Session latency
 
-The verification reports contain exact numerical errors, timing tables and coverage
-limits. M4 measured approximately 2× decode speedup on one fixture, but only about
-1.062× total-step speedup. Its graph test does not capture full-model inference,
-and its 10,000-step replay is control-plane stress, not 10,000 inference steps.
+On the RTX 5060 Ti, suffix burst went from **22.73 s to 0.658 s** per step.
+The largest change was prefill, which fell from 20.88 s to 379.204 ms.
+The input was one recorded desktop frame, 880 visual tokens and 43 text
+tokens. Both modes emitted the same 14 tokens and ActionPacket payload
+(`dx=10, dy=-1, wheel=0`) with zero audited post-SEAL GPU allocations.
 
-M5 preserves `core/abi/` and `cortex/trunk/` byte-for-byte from M4. Its delta and
+| Product-923, ms | M4 sequential | M4 burst | M6 sequential P50 | M6 burst P50 |
+|---|---:|---:|---:|---:|
+| Capture and preprocessing | 0.892 | 0.851 | 0.851 | 0.855 |
+| Vision and merger | 480.547 | 480.159 | 158.907 | 158.908 |
+| Prefill, 923 tokens | 20,910.970 | 20,877.914 | 379.573 | 379.204 |
+| Decode, 14 tokens | 2,753.054 | 1,370.764 | 210.928 | 117.817 |
+| Decode weight sweeps | 14 | 7 | 14 | 7 |
+| GPU event total | — | — | 750.220 | **656.847** |
+| Full Session wall time | 24,146.593 | 22,730.830 | 751.011 | **657.647** |
+| Wall speedup vs same M4 mode | — | — | **32.15×** | **34.56×** |
+
+[M4](M4_VERIFICATION.md) reported individual Debug host timings. [M6](M6_VERIFICATION.md)
+reports Release medians from nine warmed runs per mode. The speedups compare
+full wall times and include the build change. M6 stage times use CUDA events.
+This stateless fixture uses mock actuation. The [vLLM baseline](ROADMAP.md)
+uses five-frame recomputation and VM interaction across 66 OSWorld steps,
+so a direct speedup against it would mix different workloads.
+
+## Coverage limits
+
+M4 graph coverage is limited to the tested operations. The 10,000-step
+recorded replay exercises the control plane.
+
+M5 preserved `core/abi/` and `cortex/trunk/` byte-for-byte from M4. Its delta and
 island benchmarks are standalone kernel tests; they are not yet selected by the
 production Session. Island A fuses convolution/GDN/norm and does not fuse the
 separate delta journal. Router checks use 35 real checkpoint tensors against an

@@ -30,7 +30,7 @@ inline void print_step(const StepTelemetry& t) {
       <<",\"prefill_ms\":"<<t.prefill_ms<<",\"decode_ms\":"<<t.decode_ms<<",\"exec_ms\":"<<t.exec_ms
       <<",\"decode_weight_sweeps\":"<<t.decode_weight_sweeps<<",\"CommittedTokensPerWeightSweep\":"<<t.committed_tokens_per_weight_sweep
       <<",\"burst_proposals\":"<<t.burst_proposals<<",\"burst_accepted_tokens\":"<<t.burst_accepted_tokens
-      <<",\"total_step_ms\":"<<t.total_step_ms<<",\"action_tokens\":[";
+      <<",\"gpu_step_ms\":"<<t.gpu_step_ms<<",\"total_step_ms\":"<<t.total_step_ms<<",\"action_tokens\":[";
     for (std::size_t i=0;i<t.action_tokens.size();++i) { if(i) std::cout<<','; std::cout<<t.action_tokens[i]; }
     std::cout<<"],\"action_wire\":\"";
     for (unsigned char c:t.action_wire) {
@@ -40,6 +40,7 @@ inline void print_step(const StepTelemetry& t) {
     }
     std::cout<<"\",\"action\":{\"transaction_id\":"<<t.action.transaction_id<<",\"receipt_id\":"<<t.action.receipt_id
       <<",\"dx\":"<<t.action.dx<<",\"dy\":"<<t.action.dy<<",\"wheel\":"<<t.action.wheel
+      <<",\"motor_class\":"<<t.action.motor_class<<",\"flags\":"<<t.action.flags<<",\"reserved\":"<<t.action.reserved
       <<",\"token_begin\":"<<t.action.token_begin<<",\"token_count\":"<<t.action.token_count
       <<"},\"transaction_phase\":"<<unsigned(t.transaction_phase)<<",\"receipt_phase\":"<<unsigned(t.receipt_phase)
       <<",\"reconciled_match\":"<<(t.reconciled_match?"true":"false")<<",\"frame_evidence_fresh\":"<<(t.frame_evidence_fresh?"true":"false")<<"}\n";

@@ -16,11 +16,22 @@
       }
     },
     {
+      "name": "native-perf",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/native-perf",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      },
+      "inherits": "native"
+    },
+    {
       "name": "portable-multiarch",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/portable-multiarch",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "g++-15",
+        "CMAKE_CUDA_HOST_COMPILER": "g++-15",
         "CMAKE_CUDA_ARCHITECTURES": "80;89;90;100;120",
         "TP_PHASE": "4"
       }
@@ -32,6 +43,10 @@
       "configurePreset": "native"
     },
     {
+      "name": "native-perf",
+      "configurePreset": "native-perf"
+    },
+    {
       "name": "portable-multiarch",
       "configurePreset": "portable-multiarch"
     }
@@ -40,6 +55,13 @@
     {
       "name": "native",
       "configurePreset": "native",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "native-perf",
+      "configurePreset": "native-perf",
       "output": {
         "outputOnFailure": true
       }

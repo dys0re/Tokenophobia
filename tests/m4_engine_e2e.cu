@@ -84,6 +84,45 @@ int main(int argc,char** argv) {
             StepTelemetry invalid; require(!session.step_multimodal({},prompt,unsigned(first-prompt.begin()),actuator,invalid),"short frame accepted");
             require(actuator.total_dispatch_calls()==1,"invalid input side effect");
         }
+        // Both modes above warm the exact product input. Alternate modes to
+        // sample the same thermal window; report independent medians per field.
+        require(prompt.size()==923 && baseline.action_tokens.size()==14,"Product-923 fixture changed");
+        std::vector<StepTelemetry> samples[2];
+        std::size_t free_before{},free_after{},total{};
+        check(cudaMemGetInfo(&free_before,&total));
+        tp_m1_audit_begin();
+        for (unsigned run=0;run<9;++run) for (unsigned burst=0;burst<2;++burst) {
+            Session session(runtime,SessionMode::StatelessWindow,burst!=0);
+            clock::MockActuator actuator;
+            auto& step=samples[burst].emplace_back();
+            check(session.step_multimodal(raw,prompt,unsigned(first-prompt.begin()),actuator,step));
+            auto packet=step.action;
+            packet.transaction_id=baseline.action.transaction_id;
+            packet.receipt_id=baseline.action.receipt_id;
+            require(step.action_tokens==baseline.action_tokens && step.action_wire==baseline.action_wire &&
+                !std::memcmp(&packet,&baseline.action,sizeof(packet)) && step.tape_pos==937 &&
+                step.decode_weight_sweeps==(burst?7u:14u) && step.reconciled_match &&
+                actuator.total_dispatch_calls()==1,"warmed Product-923 parity");
+        }
+        const auto allocations=tp_m1_audit_end();
+        check(cudaMemGetInfo(&free_after,&total));
+        require(!allocations && free_before==free_after,"Product-923 allocation or VRAM drift");
+        for (unsigned burst=0;burst<2;++burst) {
+            auto median=[&](double StepTelemetry::*field) {
+                std::vector<double> values;
+                for (const auto& step:samples[burst]) values.push_back(step.*field);
+                std::sort(values.begin(),values.end());
+                return values[values.size()/2];
+            };
+            std::cout<<"Product-923 burst="<<burst<<" n="<<samples[burst].size()
+                <<" capture_p50="<<median(&StepTelemetry::capture_preprocess_ms)
+                <<" vision_p50="<<median(&StepTelemetry::vision_ms)
+                <<" prefill_p50="<<median(&StepTelemetry::prefill_ms)
+                <<" decode_p50="<<median(&StepTelemetry::decode_ms)
+                <<" gpu_p50="<<median(&StepTelemetry::gpu_step_ms)
+                <<" wall_p50="<<median(&StepTelemetry::total_step_ms)
+                <<" post_seal_allocs="<<allocations<<" vram_delta_bytes="<<free_before-free_after<<'\n';
+        }
         {
             Session session(runtime,SessionMode::StatelessWindow); ThrowingObservation unavailable;
             clock::MockActuator actuator; StepTelemetry out;

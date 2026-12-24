@@ -13,7 +13,7 @@ struct StepTelemetry {
     std::uint32_t tape_pos{};
     std::uint64_t decode_weight_sweeps{}, burst_proposals{}, burst_accepted_tokens{};
     double committed_tokens_per_weight_sweep{};
-    double capture_preprocess_ms{}, vision_ms{}, prefill_ms{}, decode_ms{}, exec_ms{}, total_step_ms{};
+    double capture_preprocess_ms{}, vision_ms{}, prefill_ms{}, decode_ms{}, exec_ms{}, gpu_step_ms{}, total_step_ms{};
     std::vector<abi::TokenId> action_tokens;
     std::string action_wire;
     abi::ActionPacket action{};

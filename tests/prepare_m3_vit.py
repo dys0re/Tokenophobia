@@ -60,6 +60,7 @@ def main():
     parser.add_argument('--model', '--model-dir', type=Path, default=Path(DEFAULT_MODEL))
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--intermediates', action='store_true', help='export red-image block checkpoints for numerical diagnosis')
+    parser.add_argument('--desktop', type=Path, help='include a 1280x720 BGRX capture for M6')
     args = parser.parse_args()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(4)
@@ -87,7 +88,12 @@ def main():
     del weights
     processor = Qwen2VLImageProcessor.from_pretrained(args.model, local_files_only=True)
     tensors = {}
-    for name, image in zip(CASES, images()):
+    cases = dict(zip(CASES, images(), strict=True))
+    if args.desktop:
+        raw = np.fromfile(args.desktop, dtype=np.uint8).reshape(720, 1280, 4)
+        tensors['desktop.bgrx'] = raw
+        cases['desktop'] = Image.fromarray(raw[:, :, [2, 1, 0]])
+    for name, image in cases.items():
         processed = processor(images=image, return_tensors='pt')
         grid = processed['image_grid_thw']
         assert grid.tolist() == [[1, 44, 80]], grid
@@ -137,7 +143,7 @@ def main():
         print(f'{name}: grid={grid.tolist()} embeddings={tuple(merged.shape)}', flush=True)
     fingerprint = hashlib.blake2b((args.model/'config.json').read_bytes() +
                                  (args.model/'model.safetensors.index.json').read_bytes(), digest_size=16).digest()
-    write_fixture(args.output, tensors, {'milestone': 'M3-A', 'cases': CASES,
+    write_fixture(args.output, tensors, {'milestone': 'M3-A', 'cases': tuple(cases),
                   'model': str(args.model), 'reference': 'Transformers Qwen3_5VisionModel FP32 tower and math SDPA; BF16 input and encoder boundary',
                   'preprocessor': processor.to_dict(), 'position_origin': 0}, model_fingerprint=fingerprint)
     print(f'Wrote {args.output}', flush=True)

@@ -44,6 +44,11 @@ struct EngineRuntime::Impl {
     detail::Buffer<__half> key_scales,value_scales;
     detail::Buffer<unsigned char> bank_memory[2], burst_bank;
     clock::PipelineScheduler pipeline;
+    host::CudaEvent stages[5];
+    // Each iteration can enqueue eight draft rows and one correction.
+    static constexpr std::size_t staging_rows=128*(8+1);
+    host::PinnedHostBuffer staging;
+    std::size_t staged{};
     std::size_t pipeline_slot{};
     bool pipeline_pending=false;
     std::vector<bool> pipeline_used;

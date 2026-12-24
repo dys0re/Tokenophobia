@@ -49,7 +49,6 @@ std::uint64_t Session::capture(std::span<const unsigned char> raw,bool preproces
         check(r.pipeline.record_frame_ready(r.pipeline_slot));
         check(r.pipeline.wait_frame_ready_on_compute(r.pipeline_slot));
         r.pipeline_pending=true;
-        check(cudaStreamSynchronize(ingress)); check(r.ring.poll_retirements());
         if (!preprocess && !await_commit) r.finish_pipeline();
     } catch (...) { (void)cudaDeviceSynchronize(); (void)r.ring.retire_slot(lease.slot_idx); throw; }
     return lease.frame.frame_id;
@@ -103,13 +102,17 @@ host::Status Session::step_multimodal(std::span<const unsigned char> raw,std::sp
         require(prompt.size()+128<=r.tape.capacity-r.tx.canonical_frontier().tape_pos,"tape capacity exhausted");
         out={}; out.step_id=++step_id_; out.action_tokens.reserve(128); out.action_wire.reserve(1024);
         std::copy(raw.begin(),raw.end(),r.recorded_frame.begin());
-        auto stage=Time::now(); out.frame_id=capture(raw,true); out.capture_preprocess_ms=elapsed(stage); stage=Time::now();
+        r.staged=0;
+        auto mark=[&](unsigned i) { check(cudaEventRecord(r.stages[i].get(),compute)); };
+        check(cudaEventRecord(r.stages[0].get(),r.pipeline.ingress_stream()));
+        out.frame_id=capture(raw,true);
+        mark(1);
         const auto base=r.tx.canonical_frontier().tape_pos;
         const auto origin=std::int32_t(base+r.tx.canonical_frontier().rope.position_delta);
         abi::VisualTokenPlan visual{}; abi::PositionPlan vp{};
         check(r.vit.forward(r.patches.p,r.visual_hidden.p,compute));
         check(r.merger.forward(r.visual_hidden.p,r.visual_embedding.p,visual,vp,out.frame_id,origin+int(begin),compute));
-        check(cudaStreamSynchronize(compute)); out.vision_ms=elapsed(stage); stage=Time::now();
+        mark(2);
         check(cudaMemcpyAsync(r.ids.p,prompt.data(),prompt.size_bytes(),cudaMemcpyHostToDevice,compute));
         check(cortex::trunk::embedding_lookup_bf16(r.checkpoint.weights().embedding,r.ids.p,r.embedding.p,int(prompt.size()),compute));
         check(cudaMemcpyAsync(r.embedding.p+std::size_t(begin)*4096,r.visual_embedding.p,880ull*4096*2,cudaMemcpyDeviceToDevice,compute));
@@ -123,7 +126,7 @@ host::Status Session::step_multimodal(std::span<const unsigned char> raw,std::sp
         check(r.trunk.forward(nullptr,r.embedding.p,int(prompt.size()),
             {addr(r.positions[0].p),addr(r.positions[1].p),addr(r.positions[2].p),unsigned(prompt.size()),0},r.tape,r.tx.shadow_frontier(),r.output.p,compute));
         r.tx.shadow_frontier().rope.position_delta-=840;
-        check(cudaStreamSynchronize(compute)); out.prefill_ms=elapsed(stage); stage=Time::now();
+        mark(3);
         motor::MotorGrammar grammar(r.lexicon);
         auto append=[&](abi::TokenId token) {
             require(grammar.is_legal(token),"invalid model readout");
@@ -176,7 +179,7 @@ host::Status Session::step_multimodal(std::span<const unsigned char> raw,std::sp
             check(cudaStreamSynchronize(compute)); require(std::isfinite(result.best_logit),"invalid model readout");
             append(result.token_id); r.forward_token(result.token_id); ++out.decode_weight_sweeps;
         }
-        check(cudaStreamSynchronize(compute)); out.decode_ms=elapsed(stage); require(grammar.is_complete(),"incomplete action");
+        mark(4); require(grammar.is_complete(),"incomplete action");
         out.committed_tokens_per_weight_sweep=double(out.action_tokens.size())/double(out.decode_weight_sweeps);
         motor::DecodedAction decoded;
         check(motor::decode(out.action_tokens,r.lexicon,decoded,r.tx.current_transaction().transaction_id,0,base+unsigned(prompt.size())));
@@ -184,7 +187,20 @@ host::Status Session::step_multimodal(std::span<const unsigned char> raw,std::sp
         const auto length=unsigned(prompt.size()+out.action_tokens.size());
         auto& f=r.tx.shadow_frontier(); f.rope.temporal=f.rope.height=f.rope.width=f.tape_pos+f.rope.position_delta;
         check(r.tx.propose(length)); check(r.tx.verify(length)); check(r.tx.commit_transaction(length,{},compute));
-        complete(out,actuator,expected,false); out.total_step_ms=elapsed(start); return {};
+        complete(out,actuator,expected,false);
+        out.total_step_ms=elapsed(start);
+        // Egress already waited for compute, including the final token.
+        auto ms=[&](int a,int b) {
+            float value{};
+            check(cudaEventElapsedTime(&value,r.stages[a].get(),r.stages[b].get()));
+            return double(value);
+        };
+        out.capture_preprocess_ms=ms(0,1);
+        out.vision_ms=ms(1,2);
+        out.prefill_ms=ms(2,3);
+        out.decode_ms=ms(3,4);
+        out.gpu_step_ms=ms(0,4);
+        return {};
     } catch (const std::exception& e) { recover(); return {host::StatusCode::kInvalidState,e.what()}; }
 }
 host::Status Session::step_recorded_replay(std::span<const abi::TokenId> tokens,clock::IActuator& actuator,StepTelemetry& out) {
@@ -217,7 +233,7 @@ host::Status Session::step_recorded_replay(std::span<const abi::TokenId> tokens,
         const unsigned kind=unsigned(out.step_id%3); const unsigned proposed=length+(kind==2?1:0);
         check(materialize(proposed,r.tx.shadow_frontier(),compute)); check(r.tx.propose(proposed));
         const auto accepted=kind==0?0:length; check(r.tx.verify(accepted));
-        check(r.tx.commit_transaction(accepted,materialize,compute)); check(cudaStreamSynchronize(compute));
+        check(r.tx.commit_transaction(accepted,materialize,compute));
         complete(out,actuator,expected,accepted==0); out.total_step_ms=elapsed(start); return {};
     } catch (const std::exception& e) { recover(); return {host::StatusCode::kInvalidState,e.what()}; }
 }

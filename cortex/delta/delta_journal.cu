@@ -44,7 +44,7 @@ __global__ void apply(const float* root,tp::abi::DeltaJournalView j,unsigned p,u
     auto* u=reinterpret_cast<float*>(j.update_u);
     auto* keys=reinterpret_cast<float*>(j.update_k);
     float coeff=1,ak=0,aq=0;
-    unsigned depth=0;
+    [[maybe_unused]] unsigned depth=0;
     for(unsigned ancestor=p;ancestor!=kRootNode;ancestor=nodes[ancestor].parent) {
         assert(ancestor<n && ++depth<=j.max_depth);
         std::size_t row=std::size_t(ancestor)*kVectorFloats+base;
@@ -80,7 +80,7 @@ __global__ void commit(float* root,tp::abi::DeltaJournalView j,unsigned leaf,uns
     auto* k=reinterpret_cast<const float*>(j.update_k);
     // A tile is one complete head; each state element is read/written once.
     for(unsigned i=threadIdx.x;i<128*128;i+=blockDim.x) {
-        float sum=0,weight=1; unsigned depth=0;
+        float sum=0,weight=1; [[maybe_unused]] unsigned depth=0;
         for(unsigned n=leaf;n!=kRootNode;n=nodes[n].parent) {
             assert(n<j.capacity && ++depth<=j.max_depth);
             std::size_t row=std::size_t(n)*kVectorFloats+std::size_t(h)*128;
