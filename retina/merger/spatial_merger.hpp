@@ -3,6 +3,8 @@
 #include "core/abi/frame.hpp"
 namespace tp::retina {
 // Dense raster positions, int32 device arrays; origin is supplied explicitly.
+// Serialize calls on one stream. The position arrays and device plan are
+// workspace views and are updated on each forward.
 class SpatialMerger {
 public:
     SpatialMerger(); ~SpatialMerger();
