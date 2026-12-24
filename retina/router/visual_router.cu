@@ -5,6 +5,7 @@
 #include <cmath>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 
@@ -13,6 +14,9 @@ namespace {
 using host::Status;
 using host::StatusCode;
 constexpr int N=880;
+constexpr int workspace_floats=5*1024*1024;
+constexpr int temporal_scratch=N*(4096+256+128+1+2*192+2*64+2);
+static_assert(temporal_scratch+2*N*64<=workspace_floats);
 const std::array<const char*,35> names={{"surprise_scale","gate_alpha","global_queries",
  "vis_norm.weight","vis_norm.bias","goal_norm.weight","goal_norm.bias","act_norm.weight","act_norm.bias",
  "vis_proj.weight","goal_proj.weight","goal_proj.bias","act_proj.weight","routed_proj.weight",
@@ -103,6 +107,12 @@ struct HybridRetinaVisualRouter::Impl {
     void* blas_workspace{};
     float* score{};
     bool ready{};
+    Status linear(const float* input,int weight,float* output,int rows,int in,int out) {
+        const float alpha=1,beta=0;
+        const auto result=cublasSgemm(blas,CUBLAS_OP_T,CUBLAS_OP_N,out,rows,in,&alpha,
+            weights[weight],in,input,in,&beta,output,out);
+        return result==CUBLAS_STATUS_SUCCESS ? Status{}:Status{StatusCode::kCudaError,"router linear"};
+    }
     ~Impl() { for(auto p:weights) cudaFree(p); cudaFree(workspace); cudaFree(output); cudaFree(indices); cudaFree(coords); cudaFree(position_dev); if(blas) cublasDestroy(blas); cudaFree(blas_workspace); }
 };
 HybridRetinaVisualRouter::HybridRetinaVisualRouter():impl_(std::make_unique<Impl>()) {}
@@ -112,6 +122,9 @@ const float* HybridRetinaVisualRouter::salience_scores() const { return impl_->s
 const int* HybridRetinaVisualRouter::selected_indices() const { return impl_->indices; }
 abi::PositionPlan HybridRetinaVisualRouter::positions() const { return impl_->position; }
 Status HybridRetinaVisualRouter::initialize(const std::string& path) {
+    return load(path,false);
+}
+Status HybridRetinaVisualRouter::load(const std::string& path,bool temporal) {
     if(impl_->ready) return {StatusCode::kInvalidState,"router already initialized"};
     auto p=std::make_unique<Impl>();
     try {
@@ -126,15 +139,18 @@ Status HybridRetinaVisualRouter::initialize(const std::string& path) {
             if(name!=names[i] || count!=counts[i]) throw std::runtime_error("router tensor schema mismatch");
             std::vector<float> values(count); read(values.data(),count*4);
             for(float v:values) if(!std::isfinite(v)) throw std::runtime_error("nonfinite router weight");
+            if(temporal && !(i==3 || i==4 || i==9 || (i>=22 && i<=30))) continue;
             auto s=Status::cuda(cudaMalloc(&p->weights[i],count*4),"router weights"); if(!s) return s;
             s=Status::cuda(cudaMemcpy(p->weights[i],values.data(),count*4,cudaMemcpyHostToDevice),"router upload"); if(!s) return s;
         }
         if(f.peek()!=std::char_traits<char>::eof()) throw std::runtime_error("router trailing data");
-        auto s=Status::cuda(cudaMalloc(&p->workspace,5*1024*1024*sizeof(float)),"router workspace"); if(!s) return s;
+        auto s=Status::cuda(cudaMalloc(&p->workspace,workspace_floats*sizeof(float)),"router workspace"); if(!s) return s;
         s=Status::cuda(cudaMalloc(&p->output,884*4096*sizeof(__nv_bfloat16)),"router output"); if(!s) return s;
         s=Status::cuda(cudaMalloc(&p->indices,884*sizeof(int)),"router indices"); if(!s) return s;
-        s=Status::cuda(cudaMalloc(&p->coords,3*884*sizeof(int)),"router positions"); if(!s) return s;
-        s=Status::cuda(cudaMalloc(&p->position_dev,sizeof(abi::PositionPlan)),"router position plan"); if(!s) return s;
+        if(!temporal) {
+            s=Status::cuda(cudaMalloc(&p->coords,3*884*sizeof(int)),"router positions"); if(!s) return s;
+            s=Status::cuda(cudaMalloc(&p->position_dev,sizeof(abi::PositionPlan)),"router position plan"); if(!s) return s;
+        }
         s=Status::cuda(cudaMalloc(&p->blas_workspace,4*1024*1024),"router BLAS workspace"); if(!s) return s;
         if(cublasCreate(&p->blas)!=CUBLAS_STATUS_SUCCESS || cublasSetMathMode(p->blas,CUBLAS_PEDANTIC_MATH)!=CUBLAS_STATUS_SUCCESS) return {StatusCode::kCudaError,"router cuBLAS initialization"};
         p->ready=true; impl_=std::move(p); return {};
@@ -156,9 +172,7 @@ Status HybridRetinaVisualRouter::route(const __nv_bfloat16* visual,const __nv_bf
     if(cublasSetStream(p.blas,stream)!=CUBLAS_STATUS_SUCCESS ||
         cublasSetWorkspace(p.blas,p.blas_workspace,4*1024*1024)!=CUBLAS_STATUS_SUCCESS) return {StatusCode::kCudaError,"router stream"};
     auto linear=[&](const float* x,int wi,float* y,int rows,int in,int out) {
-        float alpha=1,beta=0;
-        auto r=cublasSgemm(p.blas,CUBLAS_OP_T,CUBLAS_OP_N,out,rows,in,&alpha,w[wi],in,x,in,&beta,y,out);
-        return r==CUBLAS_STATUS_SUCCESS ? Status{}:Status{StatusCode::kCudaError,"router linear"};
+        return p.linear(x,wi,y,rows,in,out);
     };
     auto bias=[&](float* x,int wi,int dim,int count,bool activation=false) {
         bias_activation<<<(count+255)/256,256,0,stream>>>(x,wi<0 ? nullptr:w[wi],dim,count,activation);
@@ -197,5 +211,133 @@ Status HybridRetinaVisualRouter::route(const __nv_bfloat16* visual,const __nv_bf
     plan={reinterpret_cast<abi::DeviceAddr>(p.output),reinterpret_cast<abi::DeviceAddr>(p.position_dev),frame,
         static_cast<std::uint32_t>(k),4,static_cast<std::uint32_t>(k+4),4096,0,0};
     return Status::cuda(cudaGetLastError(),"router forward");
+}
+
+namespace {
+__global__ void temporal_inputs(const float* z,const float* previous,float* inputs) {
+    const int i=blockIdx.x*64+threadIdx.x;
+    const int offset=blockIdx.x*192+threadIdx.x;
+    const float current=z[i];
+    inputs[offset]=current;
+    inputs[offset+64]=previous[i];
+    inputs[offset+128]=current-previous[i];
+    inputs[N*192+offset]=current;
+    inputs[N*192+offset+64]=current;
+    inputs[N*192+offset+128]=0;
+}
+
+__global__ void gather_visual(const __nv_bfloat16* visual,const int* indices,__nv_bfloat16* output) {
+    const int row=blockIdx.x;
+    for(int d=threadIdx.x;d<4096;d+=blockDim.x)
+        output[row*4096+d]=visual[indices[row]*4096+d];
+}
+}
+
+Status TemporalAdaptiveRouter::initialize(const std::string& path) {
+    auto status=storage_.load(path,true);
+    if(!status) return status;
+    // Two disjoint FP32 [880,64] banks at the end of the preallocated workspace.
+    pending_z_=storage_.impl_->workspace+temporal_scratch;
+    state_.previous_z=pending_z_+N*64;
+    return {};
+}
+
+void TemporalAdaptiveRouter::commit() {
+    std::swap(pending_z_,state_.previous_z);
+    state_.valid=true;
+}
+
+Status TemporalAdaptiveRouter::route_frame(const __nv_bfloat16* visual,int x,int y,unsigned target_k,
+    bool adaptive,TemporalVisualPlan& plan,cudaStream_t stream) {
+    auto& p=*storage_.impl_;
+    if(!p.ready || !visual) return {StatusCode::kInvalidArgument,"invalid temporal router input"};
+    if(cublasSetStream(p.blas,stream)!=CUBLAS_STATUS_SUCCESS ||
+        cublasSetWorkspace(p.blas,p.blas_workspace,4*1024*1024)!=CUBLAS_STATUS_SUCCESS)
+        return {StatusCode::kCudaError,"temporal router stream"};
+    auto& w=p.weights;
+    auto norm=p.workspace, v=norm+N*4096, hidden=v+N*256, salience=hidden+N*128;
+    auto inputs=salience+N, surprise_hidden=inputs+2*N*192, scores=surprise_hidden+2*N*64;
+    layernorm<<<N,256,0,stream>>>(visual,w[3],w[4],norm,4096);
+    if(!p.linear(norm,9,v,N,4096,256) || !p.linear(v,26,pending_z_,N,256,64))
+        return {StatusCode::kCudaError,"temporal projection"};
+    plan.compacted=visual;
+    plan.changed_patches=N;
+    if(state_.valid) {
+        temporal_inputs<<<N,64,0,stream>>>(pending_z_,state_.previous_z,inputs);
+        if(!p.linear(inputs,27,surprise_hidden,2*N,192,64) || !p.linear(v,22,hidden,N,256,128))
+            return {StatusCode::kCudaError,"temporal hidden layers"};
+        bias_activation<<<(2*N*64+255)/256,256,0,stream>>>(surprise_hidden,w[28],64,2*N*64,true);
+        bias_activation<<<(N*128+255)/256,256,0,stream>>>(hidden,w[23],128,N*128,true);
+        if(!p.linear(surprise_hidden,29,scores,2*N,64,1) || !p.linear(hidden,24,salience,N,128,1))
+            return {StatusCode::kCudaError,"temporal scores"};
+        bias_activation<<<(2*N+255)/256,256,0,stream>>>(scores,w[30],1,2*N,false);
+        bias_activation<<<(N+255)/256,256,0,stream>>>(salience,w[25],1,N,false);
+        auto status=Status::cuda(cudaMemcpyAsync(surprise_.data(),scores,sizeof(surprise_),cudaMemcpyDeviceToHost,stream),"surprise download");
+        if(!status) return status;
+        status=Status::cuda(cudaMemcpyAsync(salience_.data(),salience,sizeof(salience_),cudaMemcpyDeviceToHost,stream),"salience download");
+        if(!status) return status;
+        status=Status::cuda(cudaStreamSynchronize(stream),"temporal scores");
+        if(!status) return status;
+        plan.changed_patches=0;
+        for(int i=0;i<N;++i) {
+            delta_[i]=surprise_[i]-surprise_[N+i];
+            plan.changed_patches+=delta_[i]>1.f;
+        }
+    }
+    plan.dense_fallback=!state_.valid || (adaptive && plan.changed_patches>220);
+    const unsigned k=std::clamp(target_k,64u,880u);
+    if(plan.dense_fallback || k==N) {
+        plan.count=N;
+        std::iota(plan.selected_indices.begin(),plan.selected_indices.end(),0);
+        return Status::cuda(cudaGetLastError(),"dense temporal route");
+    }
+
+    bool selected[N]{};
+    unsigned count=0,limit=k;
+    auto add_patch=[&](int row,int col) {
+        const int index=std::clamp(row,0,21)*40+std::clamp(col,0,39);
+        if(count<limit && !selected[index]) {
+            selected[index]=true;
+            ++count;
+        }
+    };
+    auto add_2x2=[&](int index) {
+        for(int row=0;row<2;++row)
+            for(int col=0;col<2;++col) add_patch(index/40+row,index%40+col);
+    };
+    const int cx=std::clamp(x,0,1919)*40/1920,cy=std::clamp(y,0,1079)*22/1080;
+    for(int row=cy-1;row<=cy+2;++row)
+        for(int col=cx-1;col<=cx+2;++col) add_patch(row,col);
+    auto rank=[&](const auto& scores) {
+        std::iota(order_.begin(),order_.end(),0);
+        std::sort(order_.begin(),order_.end(),[&](int a,int b) {
+            return scores[a]==scores[b]?a<b:scores[a]>scores[b];
+        });
+    };
+    rank(delta_);
+    // Reserve room for the rods even at the minimum K.
+    limit=std::min(count+k*2/5,k-32);
+    for(int index:order_) {
+        if(count==limit || delta_[index]<=0.2f) break;
+        add_2x2(index);
+    }
+    limit=count+32;
+    for(int row:{1,5,10,15,20})
+        for(int col:{2,8,14,20,26,32,37}) add_patch(row,col);
+    limit=k;
+    rank(salience_);
+    for(int index:order_) {
+        if(count==k) break;
+        add_2x2(index);
+    }
+    plan.count=0;
+    for(int i=0;i<N;++i)
+        if(selected[i]) plan.selected_indices[plan.count++]=i;
+    auto status=Status::cuda(cudaMemcpyAsync(p.indices,plan.selected_indices.data(),k*sizeof(int),
+        cudaMemcpyHostToDevice,stream),"temporal indices");
+    if(!status) return status;
+    gather_visual<<<k,256,0,stream>>>(visual,p.indices,p.output);
+    plan.compacted=p.output;
+    return Status::cuda(cudaGetLastError(),"temporal gather");
 }
 }

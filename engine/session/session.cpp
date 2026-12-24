@@ -116,12 +116,12 @@ host::Status Session::step_multimodal(FrameBytes raw,std::span<const abi::TokenI
 }
 host::Status Session::step_serve(SessionMode mode,std::span<const FrameBytes> frames,
     std::span<const abi::TokenId> prompt,std::span<const std::uint32_t> begins,
-    bool allow_thought,bool burst,std::uint32_t max_tokens,StepTelemetry& out) {
-    return step_inference(mode,frames,prompt,begins,allow_thought,burst,max_tokens,nullptr,out);
+    bool allow_thought,bool burst,std::uint32_t max_tokens,StepTelemetry& out,CursorXY cursor) {
+    return step_inference(mode,frames,prompt,begins,allow_thought,burst,max_tokens,nullptr,out,cursor);
 }
 host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes> frames,
     std::span<const abi::TokenId> prompt,std::span<const std::uint32_t> begins,
-    bool allow_thought,bool burst,std::uint32_t max_tokens,clock::IActuator* actuator,StepTelemetry& out) {
+    bool allow_thought,bool burst,std::uint32_t max_tokens,clock::IActuator* actuator,StepTelemetry& out,CursorXY cursor) {
     std::array<std::vector<std::int32_t>,3> coordinates;
     try {
         auto& r=*runtime_.impl_; const auto start=Time::now();
@@ -132,7 +132,11 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
         require(max_tokens>0,"max_tokens must be positive");
         const auto base=mode==SessionMode::StatelessWindow?0u:r.tx.canonical_frontier().tape_pos;
         const auto room=r.tape.capacity-base;
-        require(prompt.size()<=room && max_tokens<=room-prompt.size(),"tape capacity exhausted");
+        const bool routing=mode==SessionMode::PersistentTape && frames.size()==1 && r.temporal_router;
+        const auto check_capacity=[&] {
+            require(prompt.size()<=room && max_tokens<=room-prompt.size(),"tape capacity exhausted");
+        };
+        if (!routing) check_capacity();
         for (std::size_t i=0;i<frames.size();++i) {
             const std::size_t begin=begins[i], end=begin+image_rows;
             require(frames[i].size()==r.frame_bytes,"expected 1280x720 BGRX frame");
@@ -148,7 +152,8 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
         if (mode==SessionMode::StatelessWindow) r.reset_window();
         require(!r.recorded_state,"recorded replay state cannot feed model inference; reset the window");
         allow_thought=allow_thought && r.config.enable_thought_escape;
-        out={}; out.step_id=++step_id_; out.token_ids.reserve(max_tokens);
+        out={}; out.step_id=++step_id_;
+        if (!routing) out.token_ids.reserve(max_tokens);
         out.action_tokens.reserve(std::min(max_tokens,128u));
         if (actuator) std::copy(frames.front().begin(),frames.front().end(),r.recorded_frame.begin());
         r.staged=0;
@@ -156,7 +161,8 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
         mark(0);
         check(r.tx.begin_transaction(compute));
         auto& frontier=r.tx.shadow_frontier();
-        auto logical=frontier.tape_pos+frontier.rope.position_delta;
+        const auto initial_delta=frontier.rope.position_delta;
+        auto logical=frontier.tape_pos+initial_delta;
         auto image_base=logical;
         for (auto& axis:coordinates) axis.resize(prompt.size());
         std::array<bool,EngineRuntime::Impl::max_frames> captured{};
@@ -167,13 +173,18 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
         auto cache_embedding=[&](auto slot) {
             return r.vision_cache_embeddings.p+(slot-cache.begin())*r.visual_embedding_elements;
         };
+        retina::TemporalVisualPlan plan;
+        auto& compact_prompt=r.compact_prompt;
+        unsigned rows=image_rows;
+        out.visual_tokens_used=frames.size()*image_rows;
+        const auto* visual_data=r.visual_embedding.p;
         std::size_t frame=0;
         for (std::size_t offset=0;offset<prompt.size();) {
-            const auto count=std::min<std::size_t>(r.config.max_prompt_tokens,prompt.size()-offset);
-            const auto end=offset+count;
-            const auto slice=prompt.subspan(offset,count);
+            auto count=std::min<std::size_t>(r.config.max_prompt_tokens,prompt.size()-offset);
+            auto end=offset+count;
             bool embedded=false;
             auto embed=[&] {
+                const auto slice=prompt.subspan(offset,count);
                 check(cudaMemcpyAsync(r.ids.p,slice.data(),slice.size_bytes(),cudaMemcpyHostToDevice,compute));
                 check(cortex::trunk::embedding_lookup_bf16(r.checkpoint.weights().embedding,r.ids.p,r.embedding.p,int(count),compute));
                 embedded=true;
@@ -185,7 +196,6 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
                         coordinates[0][i]=coordinates[1][i]=coordinates[2][i]=int(logical);
                     continue;
                 }
-                const auto stop=std::min(end,next+image_rows);
                 if (i==next) {
                     image_base=logical;
                     const auto raw=frames[frame];
@@ -235,20 +245,45 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
                         }
                     }
                     check(cudaEventRecord(events[2].get(),compute));
+                    if (routing) {
+                        check(cudaStreamSynchronize(compute));
+                        const auto route_start=Time::now();
+                        check(r.temporal_router->route_frame(visual_data,cursor.x,cursor.y,r.config.visual_k,
+                            r.config.visual_adaptive,plan,compute));
+                        check(cudaStreamSynchronize(compute));
+                        out.router_ms=elapsed(route_start);
+                        out.router_dense_fallback=plan.dense_fallback;
+                        out.router_changed_patches=plan.changed_patches;
+                        out.visual_tokens_used=rows=plan.count;
+                        if (rows<image_rows) {
+                            require(prompt.size()-image_rows+rows<=room,"tape capacity exhausted");
+                            compact_prompt.assign(prompt.begin(),prompt.begin()+next+rows);
+                            compact_prompt.insert(compact_prompt.end(),prompt.begin()+next+image_rows,prompt.end());
+                            prompt=compact_prompt;
+                            visual_data=plan.compacted;
+                            count=std::min<std::size_t>(r.config.max_prompt_tokens,prompt.size()-offset);
+                            end=offset+count;
+                        }
+                        check_capacity();
+                        out.token_ids.reserve(max_tokens);
+                    }
                 }
+                const auto stop=std::min(end,next+rows);
                 if (!embedded) embed();
-                check(cudaMemcpyAsync(r.embedding.p+(i-offset)*hidden,r.visual_embedding.p+(i-next)*hidden,
+                check(cudaMemcpyAsync(r.embedding.p+(i-offset)*hidden,visual_data+(i-next)*hidden,
                     (stop-i)*hidden*sizeof(__nv_bfloat16),cudaMemcpyDeviceToDevice,compute));
                 for (;i<stop;++i) {
+                    const auto index=rows==image_rows?i-next:std::size_t(plan.selected_indices[i-next]);
                     coordinates[0][i]=int(image_base);
-                    coordinates[1][i]=int(image_base+(i-next)/image_width);
-                    coordinates[2][i]=int(image_base+(i-next)%image_width);
+                    coordinates[1][i]=int(image_base+index/image_width);
+                    coordinates[2][i]=int(image_base+index%image_width);
                 }
-                // The largest position reached in a partial visual span
-                // comes from width, up to base+39. Keep the base across chunks.
+                // Preserve the original 40-column grid even for sparse selections.
+                // Each complete image contributes 40 - rows to position_delta.
                 logical=image_base+int(std::min<std::size_t>(i-next,image_width));
-                if (i==next+image_rows) ++frame;
+                if (i==next+rows) ++frame;
             }
+            if (routing && frame==0) require(end<=room,"tape capacity exhausted");
             if (!embedded) embed();
             for (unsigned axis=0;axis<3;++axis)
                 check(cudaMemcpyAsync(r.positions[axis].p,coordinates[axis].data()+offset,
@@ -259,6 +294,8 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
             offset=end;
         }
         mark(1);
+        if (routing) require(frontier.rope.position_delta==initial_delta+image_width-rows,
+            "routed M-RoPE position delta mismatch");
         motor::MotorGrammar grammar(r.lexicon);
         auto append=[&](abi::TokenId token) {
             require(grammar.is_legal(token),"invalid model readout");
@@ -413,6 +450,7 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
         };
         if (actuator) {
             check(r.tx.propose(length)); check(r.tx.verify(length)); check(r.tx.commit_transaction(length,{},compute));
+            if (routing) r.temporal_router->commit();
             complete(out,*actuator,expected,false);
         } else {
             // Wait for the final token and frame egress before publishing the
@@ -420,6 +458,7 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
             if (r.pipeline_pending) r.finish_pipeline();
             else check(cudaStreamSynchronize(compute));
             check(r.tx.propose(length)); check(r.tx.verify(length)); check(r.tx.commit_transaction(length,{},compute));
+            if (routing) r.temporal_router->commit();
             out.transaction=r.tx.current_transaction();
             out.transaction_phase=out.transaction.phase;
             out.epoch=r.tx.canonical_frontier().epoch;
@@ -430,7 +469,7 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
             if (captured[i]) out.capture_preprocess_ms+=ms(events[0],events[1]);
             out.vision_ms+=ms(events[1],events[2]);
         }
-        out.prefill_ms=std::max(0.0,ms(r.stages[0],r.stages[1])-out.capture_preprocess_ms-out.vision_ms);
+        out.prefill_ms=std::max(0.0,ms(r.stages[0],r.stages[1])-out.capture_preprocess_ms-out.vision_ms-out.router_ms);
         out.decode_ms=ms(r.stages[1],r.stages[2]);
         out.gpu_step_ms=ms(r.stages[0],r.stages[2]);
         out.total_step_ms=elapsed(start);

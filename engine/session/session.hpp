@@ -9,7 +9,11 @@
 namespace tp::engine {
 enum class SessionMode { StatelessWindow, PersistentTape };
 using FrameBytes = std::span<const unsigned char>;
+struct CursorXY { int x=960, y=540; };
 struct StepTelemetry {
+    std::uint32_t visual_tokens_used{}, router_changed_patches{};
+    bool router_dense_fallback{};
+    double router_ms{};
     std::uint64_t step_id{}, epoch{}, frame_id{};
     std::uint32_t tape_pos{};
     std::uint64_t decode_weight_sweeps{}, burst_proposals{}, burst_accepted_tokens{};
@@ -41,7 +45,7 @@ public:
     host::Status reset();
     host::Status step_serve(SessionMode, std::span<const FrameBytes> frames,
         std::span<const abi::TokenId> prompt_tokens, std::span<const std::uint32_t> image_pad_begins,
-        bool allow_thought_escape, bool enable_burst, std::uint32_t max_tokens, StepTelemetry&);
+        bool allow_thought_escape, bool enable_burst, std::uint32_t max_tokens, StepTelemetry&, CursorXY cursor={});
     host::Status step_recorded_replay(std::span<const abi::TokenId>,clock::IActuator&,StepTelemetry&);
     std::size_t receipt_count() const;
     abi::Epoch epoch() const;
@@ -55,6 +59,6 @@ private:
     void recover() noexcept;
     host::Status step_inference(SessionMode, std::span<const FrameBytes>, std::span<const abi::TokenId>,
         std::span<const std::uint32_t>, bool allow_thought_escape, bool enable_burst, std::uint32_t max_tokens,
-        clock::IActuator*, StepTelemetry&);
+        clock::IActuator*, StepTelemetry&, CursorXY cursor={});
 };
 }
