@@ -3,10 +3,17 @@
 #include "core/host/device_probe.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <string_view>
 #include <unistd.h>
 
 namespace tp::engine {
 using namespace detail;
+namespace {
+constexpr std::size_t kFullLmHeadBytes = std::size_t(248320) * 4096 * 2;
+constexpr std::size_t kResidentScratchBytes = 64ull * 1024 * 1024;
+constexpr std::size_t kSafetyHeadroomBytes = 512ull * 1024 * 1024;
+}
 RuntimeTelemetry EngineRuntime::inspect(const EngineConfig& config) {
     RuntimeTelemetry t;
     check(host::probe_device(0,t.device));
@@ -104,12 +111,6 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
         r.embedding.allocate(std::size_t(config.max_prompt_tokens)*4096); r.output.allocate(std::size_t(config.max_prompt_tokens)*4096);
         r.trunk.initialize(r.checkpoint.weights(),int(config.max_prompt_tokens),cortex::trunk::fp8_tape_attention);
         check(r.head.initialize(r.lexicon,8));
-        if (config.enable_thought_escape) {
-            load_pinned_head(config.model_dir,r.full_head_weights);
-            check(r.full_head.initialize(r.lexicon,static_cast<const __nv_bfloat16*>(r.full_head_weights.data()),
-                abi::ResidencyPolicy::CompactOnly,1,true));
-            if (r.lexicon.local_id(248046)<0) r.full_logits.allocate(motor::MotorLexicon::vocab);
-        }
         if (config.enable_suffix_burst) {
             require(config.max_prompt_tokens>=8,"suffix burst requires at least eight token slots");
             r.burst_bank.allocate(bank_bytes);
@@ -155,9 +156,28 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
             check(r.verifier.verify(r.head,reinterpret_cast<const __nv_bfloat16*>(r.tx.shadow_frontier().last_hidden),
                 r.output.p,candidates.data(),masks.data(),8,8,verified,r.pipeline.compute_stream()));
         }
-        if (config.enable_thought_escape)
+        if (config.enable_thought_escape) {
+            if (r.lexicon.local_id(248046)<0) r.full_logits.allocate(motor::MotorLexicon::vocab);
+            // Finish the other warmups before measuring the live device budget.
+            check(cudaStreamSynchronize(compute));
+            std::size_t free_bytes{},total_bytes{};
+            check(cudaMemGetInfo(&free_bytes,&total_bytes));
+            t.free_bytes_before_full_head=free_bytes;
+            const auto* override=std::getenv("TP_FULL_HEAD_POLICY");
+            const std::string_view policy=override?override:"auto";
+            require(policy=="auto" || policy=="resident" || policy=="compact",
+                "TP_FULL_HEAD_POLICY must be auto, resident, or compact");
+            const auto resident=policy=="resident" || (policy=="auto" &&
+                free_bytes>=kFullLmHeadBytes+kResidentScratchBytes+kSafetyHeadroomBytes);
+
+            load_pinned_head(config.model_dir,r.full_head_weights);
+            check(r.full_head.initialize(r.lexicon,static_cast<const __nv_bfloat16*>(r.full_head_weights.data()),
+                resident?abi::ResidencyPolicy::FullLmHeadResident:abi::ResidencyPolicy::CompactOnly,1,!resident));
+            if (resident) r.full_head_weights={};
+            t.full_head_resident=resident;
             check(r.full_head.execute(reinterpret_cast<__nv_bfloat16*>(r.tx.shadow_frontier().last_hidden),
                 1,nullptr,r.result.p,r.full_logits.p,compute));
+        }
         check(r.tx.abort_transaction()); r.reset_window();
         t.scratch_bytes=r.trunk.workspace_bytes()+r.vit.workspace_bytes()+r.merger.workspace_bytes()+r.head.gpu_scratch_bytes()+512*4;
         t.scratch_bytes+=r.compact_logits.storage.size()+r.full_head.gpu_scratch_bytes()+r.full_logits.storage.size();
@@ -174,8 +194,11 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
     // Existing module owners allocate their static workspaces at boot; do not
     // allocate a second unused Arena image over those same resident payloads.
     require(t.allocated_bytes<=t.memory_plan_bytes,"module allocations exceed validated MemoryPlan");
+    // The optional full head is admitted against measured free VRAM after the base plan.
+    if (t.full_head_resident) t.allocated_bytes+=kFullLmHeadBytes;
     check(cudaStreamSynchronize(r.pipeline.compute_stream())); std::size_t free{},total{}; check(cudaMemGetInfo(&free,&total));
-    const auto reserve=config.headroom_bytes?config.headroom_bytes:t.device.usable_vram_bytes/100*9;
+    const auto reserve=config.headroom_bytes?config.headroom_bytes:
+        (t.full_head_resident?kSafetyHeadroomBytes:t.device.usable_vram_bytes/100*9);
     require(free>=reserve,"boot violates device headroom"); t.free_bytes_at_seal=free; t.sealed=true;
 }
 EngineRuntime::~EngineRuntime() = default;

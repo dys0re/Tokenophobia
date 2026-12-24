@@ -98,7 +98,7 @@ inline void step(Session& session,const Json& request) {
         <<",\"margin_action_minus_thought\":"<<out.margin_action_minus_thought<<"}\n"<<std::flush;
 }
 
-inline void serve(Session& session) {
+inline void serve(Session& session,const RuntimeTelemetry& telemetry) {
     // Use the same optional external allocation audit as the M4 test.
     const bool audited=std::getenv("TP_REQUIRE_M1_AUDIT")!=nullptr;
     std::size_t free_before{},total{};
@@ -107,7 +107,10 @@ inline void serve(Session& session) {
         check(cudaMemGetInfo(&free_before,&total));
         tp_m1_audit_begin();
     }
-    std::cout<<"{\"ready\":true}\n"<<std::flush;
+    std::cout<<"{\"ready\":true,\"full_head_resident\":"<<(telemetry.full_head_resident?"true":"false")
+        <<",\"tape_capacity\":"<<telemetry.profile.max_tape_len
+        <<",\"free_bytes_before_full_head\":"<<telemetry.free_bytes_before_full_head
+        <<",\"free_bytes_at_seal\":"<<telemetry.free_bytes_at_seal<<"}\n"<<std::flush;
     bool quit=false;
     for (std::string line;std::getline(std::cin,line);) {
         try {
@@ -129,7 +132,8 @@ inline void serve(Session& session) {
         std::size_t free_after{};
         check(cudaMemGetInfo(&free_after,&total));
         std::cerr<<"IPC post-SEAL allocations="<<calls<<" VRAM delta bytes="
-            <<std::int64_t(free_before)-std::int64_t(free_after)<<" free bytes at ready="<<free_before<<'\n';
+            <<std::int64_t(free_before)-std::int64_t(free_after)<<" free before="<<free_before
+            <<" free after="<<free_after<<'\n';
         require(calls==0 && free_before==free_after,"IPC allocation or VRAM drift after SEAL");
     }
     if (quit) std::cout<<"{\"ok\":true}\n"<<std::flush;

@@ -21,8 +21,9 @@ struct RuntimeTelemetry {
     abi::TargetProfile profile{};
     std::uint64_t memory_plan_bytes{}, visual_weight_bytes{}, language_weight_bytes{},
         lexicon_weight_bytes{}, tape_bytes{}, frontier_bytes{}, scratch_bytes{},
-        allocated_bytes{}, free_bytes_at_seal{}, shm_bytes{};
+        allocated_bytes{}, free_bytes_before_full_head{}, free_bytes_at_seal{}, shm_bytes{};
     bool sealed = false, recorded_replay_only = false;
+    bool full_head_resident = false;
 };
 class Session;
 // Single host owner. Sessions borrow this runtime and must not outlive it.

@@ -1,4 +1,6 @@
 #include "engine/session/serve_ipc.hpp"
+#include "engine/bootstrap/serve_assets.hpp"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cerrno>
@@ -19,6 +21,7 @@ using tp::engine::detail::check;
 using tp::engine::detail::require;
 constexpr TokenId image_pad=248056, action_start=248077, thought_start=248080, thought_end=248081;
 constexpr unsigned image_rows=880;
+constexpr unsigned tape_capacity=32768;
 
 class Pipe {
 public:
@@ -36,17 +39,20 @@ public:
 
 class Server {
 public:
-    Server(const std::filesystem::path& engine,const std::filesystem::path& model,const std::filesystem::path& lexicon) {
+    Server(const std::filesystem::path& engine,const std::filesystem::path& model,const std::filesystem::path& lexicon,
+        const char* policy=nullptr) {
         Pipe input,output;
         const auto engine_path=engine.string(), model_path=model.string(), lexicon_path=lexicon.string();
+        const auto tape=std::to_string(tape_capacity);
         pid_=fork();
         require(pid_>=0,"fork failed");
         if (pid_==0) {
             if (dup2(input.fd[0],STDIN_FILENO)<0 || dup2(output.fd[1],STDOUT_FILENO)<0) _exit(126);
             for (int fd:input.fd) close(fd);
             for (int fd:output.fd) close(fd);
+            if ((policy?setenv("TP_FULL_HEAD_POLICY",policy,1):unsetenv("TP_FULL_HEAD_POLICY"))!=0) _exit(126);
             execl(engine_path.c_str(),engine_path.c_str(),"--mode","serve-ipc","--model",model_path.c_str(),
-                "--lexicon",lexicon_path.c_str(),"--enable-thought",static_cast<char*>(nullptr));
+                "--lexicon",lexicon_path.c_str(),"--enable-thought","--tape-capacity",tape.c_str(),static_cast<char*>(nullptr));
             _exit(127);
         }
         input_=input.open(1,"w");
@@ -91,6 +97,15 @@ private:
         }
     }
 };
+
+Json expect_ready(const Server& server,const char* policy) {
+    const auto line=server.read();
+    std::cout<<policy<<" ready "<<line<<std::endl;
+    const auto ready=JsonParser(line).parse();
+    require(tp::engine::ipc::flag(ready,"ready",false),"invalid ready message");
+    require(ready.at("tape_capacity").uint()==tape_capacity,"expected 32K tape");
+    return ready;
+}
 
 class TempDirectory {
 public:
@@ -209,6 +224,92 @@ void expect_bit_exact(const Json& cached,const Json& cold) {
             "cached arbitration logit changed");
 }
 
+struct ThoughtToken {
+    Json response;
+    double milliseconds;
+};
+
+ThoughtToken time_thought_token(const Server& server,const char* policy,
+    std::span<const TokenId> thought,const std::filesystem::path& frame) {
+    // The one-token limit emits only the start marker. The two-token limit
+    // adds exactly one full-head readout and one single-token trunk forward.
+    const auto start=expect_step(server,policy,step_command(thought,frame,true,true,1),thought.size(),0);
+    auto next=expect_step(server,policy,step_command(thought,frame,true,true,2),thought.size(),0);
+    require(start.at("thought_escape").text=="true" && next.at("thought_escape").text=="true" &&
+        start.at("completion_tokens").uint()==1 && next.at("completion_tokens").uint()==2 &&
+        next.at("token_ids").array.front().uint()==thought_start,"expected one free-form thought token");
+    const double ms=number(next,"decode_ms")-number(start,"decode_ms");
+    return {std::move(next),ms};
+}
+
+void test_full_head(const std::filesystem::path& model,const tp::motor::MotorLexicon& lexicon) {
+    using namespace tp;
+    using motor::MotorLexicon;
+    host::PinnedHostBuffer weights;
+    engine::detail::load_pinned_head(model,weights);
+    engine::detail::Buffer<__nv_bfloat16> hidden;
+    engine::detail::Buffer<motor::HeadResult> result;
+    engine::detail::Buffer<float> logits;
+    hidden.allocate(MotorLexicon::hidden);
+    result.allocate(1);
+    logits.allocate(MotorLexicon::vocab);
+    std::array<__nv_bfloat16,MotorLexicon::hidden> input;
+    for (std::size_t i=0;i<input.size();++i)
+        input[i]=__float2bfloat16(float(int((i*73)%257)-128)/128);
+    hidden.upload(input.data(),input.size());
+    host::CudaStream stream;
+    host::CudaEvent begin,end;
+    check(stream.create()); check(begin.create(cudaEventDefault)); check(end.create(cudaEventDefault));
+
+    struct Readout {
+        motor::HeadResult best{};
+        std::vector<float> logits=std::vector<float>(MotorLexicon::vocab);
+        float milliseconds{};
+    };
+    const bool audit=std::getenv("TP_REQUIRE_M1_AUDIT")!=nullptr;
+    if (audit) engine::audit_positive_control();
+    auto measure=[&](abi::ResidencyPolicy policy,const char* label) {
+        motor::FullVocabularyReadout head;
+        check(head.initialize(lexicon,static_cast<const __nv_bfloat16*>(weights.data()),policy,1,
+            policy==abi::ResidencyPolicy::CompactOnly));
+        auto run=[&] { check(head.execute(hidden.p,1,nullptr,result.p,logits.p,stream.get())); };
+        run(); check(cudaStreamSynchronize(stream.get()));
+        std::size_t before{},after{},total{};
+        check(cudaMemGetInfo(&before,&total));
+        if (audit) tp_m1_audit_begin();
+        check(cudaEventRecord(begin.get(),stream.get()));
+        constexpr int repeats=5;
+        for (int i=0;i<repeats;++i) run();
+        check(cudaEventRecord(end.get(),stream.get()));
+        check(cudaEventSynchronize(end.get()));
+        const auto calls=audit?tp_m1_audit_end():0;
+        check(cudaMemGetInfo(&after,&total));
+        Readout out;
+        check(cudaEventElapsedTime(&out.milliseconds,begin.get(),end.get()));
+        out.milliseconds/=repeats;
+        check(cudaMemcpy(&out.best,result.p,sizeof(out.best),cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(out.logits.data(),logits.p,logits.storage.size(),cudaMemcpyDeviceToHost));
+        std::cout<<label<<" full readout "<<out.milliseconds<<" ms/token free before="<<before<<" free after="<<after;
+        if (audit) std::cout<<" post-SEAL allocations="<<calls;
+        std::cout<<std::endl;
+        require(calls==0 && before==after,"full readout allocation or VRAM drift after warmup");
+        return out;
+    };
+    const auto resident=measure(abi::ResidencyPolicy::FullLmHeadResident,"resident");
+    const auto compact=measure(abi::ResidencyPolicy::CompactOnly,"compact");
+    require(resident.best.token_id==compact.best.token_id && resident.best.best_compact_idx==compact.best.best_compact_idx &&
+        std::abs(resident.best.best_logit-compact.best.best_logit)<1e-4f,"full head argmax changed with residency");
+    float max_diff=0;
+    for (std::size_t i=0;i<resident.logits.size();++i) {
+        const float diff=std::abs(resident.logits[i]-compact.logits[i]);
+        require(std::isfinite(diff),"nonfinite full readout logit");
+        max_diff=std::max(max_diff,diff);
+    }
+    require(max_diff<1e-4f,"full head logits changed with residency");
+    require(resident.milliseconds*4<compact.milliseconds,"resident full readout speedup was below 4x");
+    std::cout<<"full readout argmax="<<resident.best.token_id<<" max absolute logit difference="<<max_diff<<std::endl;
+}
+
 void test_rolling_window(const Server& server,const std::filesystem::path& frame,
     const std::vector<TokenId>& prompt,const std::vector<TokenId>& extra,std::size_t insert_at) {
     TempDirectory temp;
@@ -282,7 +383,10 @@ int main(int argc,char** argv) {
         check(lexicon.load((fixtures/"motor.tplexicon").string()));
         check(lexicon.load_tokenizer((model/"tokenizer.json").string()));
         Server server(engine,model,fixtures/"motor.tplexicon");
-        require(server.read()==R"({"ready":true})","invalid ready message");
+        const auto ready=expect_ready(server,"auto");
+        constexpr auto threshold=std::uint64_t{248320}*4096*2+576*1024*1024;
+        const bool resident=ready.at("free_bytes_before_full_head").uint()>=threshold;
+        require(ready.at("full_head_resident").text==(resident?"true":"false"),"auto ignored free VRAM threshold");
         require(server.command(R"({"cmd":"reset"})")==R"({"ok":true})","reset failed");
         std::cout<<"reset {\"ok\":true}"<<std::endl;
 
@@ -353,8 +457,22 @@ int main(int argc,char** argv) {
         for (auto key:{"action_start_logit","thought_start_logit"})
             require(action_only.at(key).text==thought_only.at(key).text,"thought gating changed arbitration logit");
 
+        const auto auto_token=time_thought_token(server,"auto thought token",thought,frame);
         require(server.command(R"({"cmd":"quit"})")==R"({"ok":true})","quit failed");
         server.wait_for_exit();
+        {
+            Server compact(engine,model,fixtures/"motor.tplexicon","compact");
+            require(expect_ready(compact,"compact").at("full_head_resident").text=="false","compact override ignored");
+            const auto compact_token=time_thought_token(compact,"compact thought token",thought,frame);
+            expect_bit_exact(auto_token.response,compact_token.response);
+            require(compact.command(R"({"cmd":"quit"})")==R"({"ok":true})","compact quit failed");
+            compact.wait_for_exit();
+            std::cout<<"single-token thought decode "<<(resident?"resident":"auto compact")<<'='<<auto_token.milliseconds
+                <<" ms/token forced compact="<<compact_token.milliseconds<<" ms/token"<<std::endl;
+            if (resident) require(auto_token.milliseconds>0 && auto_token.milliseconds*4<compact_token.milliseconds,
+                "resident thought decode speedup was below 4x");
+        }
+        if (resident) test_full_head(model,lexicon);
         require(std::stod(turn0.at("total_step_ms").text)<800 && std::stod(turn1.at("total_step_ms").text)<800,
             "persistent turn exceeded 800 ms");
         std::cout<<"PASS: persistent and stateless IPC, rolling vision parity, and arbitration telemetry\n";
