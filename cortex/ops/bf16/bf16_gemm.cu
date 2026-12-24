@@ -1,5 +1,5 @@
 #include "cortex/ops/bf16/bf16_gemm.hpp"
-#include <algorithm>
+#include <limits>
 #include <cstdint>
 #include <string>
 
@@ -64,15 +64,57 @@ Status Bf16GemmPlan::prepare(const abi::DeviceSpec& spec, const abi::TargetProfi
     TP_LT(cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,&align_w_,sizeof(align_w_)));
     TP_LT(cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES,&align_y_,sizeof(align_y_)));
     TP_LT(cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES,&align_y_,sizeof(align_y_)));
-    cublasLtMatmulHeuristicResult_t results[16]{}; int count=0;
-    TP_LT(cublasLtMatmulAlgoGetHeuristic(handle_,op_,a_,b_,c_,c_,pref,16,results,&count));
+    constexpr int requested=32, max_candidates=16, repetitions=3;
+    cublasLtMatmulHeuristicResult_t results[requested]{};
+    int count=0;
+    TP_LT(cublasLtMatmulAlgoGetHeuristic(handle_,op_,a_,b_,c_,c_,pref,requested,results,&count));
+    struct TimingEvents {
+        cudaEvent_t begin{}, end{};
+        ~TimingEvents() {
+            if (end) cudaEventDestroy(end);
+            if (begin) cudaEventDestroy(begin);
+        }
+    } events;
+    status=Status::cuda(cudaEventCreate(&events.begin),"GEMM timing start");
+    if (!status) return status;
+    status=Status::cuda(cudaEventCreate(&events.end),"GEMM timing stop");
+    if (!status) return status;
     const float alpha=1, beta=0;
-    for (int i=0;i<count;++i) {
-        if (results[i].state!=CUBLAS_STATUS_SUCCESS || results[i].workspaceSize>bytes) continue;
-        auto result=cublasLtMatmul(handle_,op_,&alpha,x,a_,w,b_,&beta,y,c_,y,c_,&results[i].algo,workspace,bytes,stream);
-        if (result!=CUBLAS_STATUS_SUCCESS) continue;
-        status=Status::cuda(cudaStreamSynchronize(stream),"GEMM real-buffer warmup"); if (!status) return status;
-        algo_=results[i].algo; ready_=true; return {};
+    float best=std::numeric_limits<float>::infinity();
+    for (int i=0, candidates=0;i<count && candidates<max_candidates;++i) {
+        const auto& candidate=results[i];
+        if (candidate.state!=CUBLAS_STATUS_SUCCESS || candidate.workspaceSize>bytes) continue;
+        auto launch=[&] {
+            return cublasLtMatmul(handle_,op_,&alpha,x,a_,w,b_,&beta,y,c_,y,c_,&candidate.algo,
+                                  workspace,bytes,stream);
+        };
+        if (launch()!=CUBLAS_STATUS_SUCCESS) continue;
+        ++candidates;
+        status=Status::cuda(cudaEventRecord(events.begin,stream),"GEMM timing start record");
+        if (!status) return status;
+        bool verified=true;
+        for (int rep=0;rep<repetitions;++rep) {
+            if (launch()!=CUBLAS_STATUS_SUCCESS) {
+                verified=false;
+                break;
+            }
+        }
+        status=Status::cuda(cudaEventRecord(events.end,stream),"GEMM timing stop record");
+        if (!status) return status;
+        status=Status::cuda(cudaEventSynchronize(events.end),"GEMM real-buffer trial");
+        if (!status) return status;
+        if (!verified) continue;
+        float elapsed{};
+        status=Status::cuda(cudaEventElapsedTime(&elapsed,events.begin,events.end),"GEMM timing elapsed");
+        if (!status) return status;
+        if (elapsed<best) {
+            best=elapsed;
+            algo_=candidate.algo;
+        }
+    }
+    if (best<std::numeric_limits<float>::infinity()) {
+        ready_=true;
+        return {};
     }
     return {StatusCode::kInvalidPlan,"no working cuBLASLt heuristic within workspace budget"};
 #undef TP_LT
