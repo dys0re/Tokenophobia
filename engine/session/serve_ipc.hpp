@@ -89,7 +89,13 @@ inline void step(Session& session,const Json& request) {
         <<",\"gpu_step_ms\":"<<out.gpu_step_ms<<",\"total_step_ms\":"<<out.total_step_ms
         <<",\"sweeps\":"<<out.decode_weight_sweeps<<",\"prompt_tokens\":"<<prompt.size()
         <<",\"completion_tokens\":"<<out.token_ids.size()<<",\"tape_pos\":"<<out.tape_pos
-        <<",\"thought_escape\":"<<(out.thought_escape?"true":"false")<<"}\n"<<std::flush;
+        <<",\"thought_escape\":"<<(out.thought_escape?"true":"false")
+        <<",\"burst_proposals\":"<<out.burst_proposals<<",\"burst_accepted_tokens\":"<<out.burst_accepted_tokens
+        <<",\"burst_correction_overrides\":"<<out.burst_correction_overrides
+        <<",\"vision_cache_hits\":"<<out.vision_cache_hits<<",\"vision_cache_misses\":"<<out.vision_cache_misses
+        <<std::defaultfloat<<std::setprecision(std::numeric_limits<double>::max_digits10)
+        <<",\"action_start_logit\":"<<out.action_start_logit<<",\"thought_start_logit\":"<<out.thought_start_logit
+        <<",\"margin_action_minus_thought\":"<<out.margin_action_minus_thought<<"}\n"<<std::flush;
 }
 
 inline void serve(Session& session) {

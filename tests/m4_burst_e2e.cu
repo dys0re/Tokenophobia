@@ -231,6 +231,8 @@ void real(const std::filesystem::path& model,const std::filesystem::path& fixtur
     std::vector<unsigned> sequence[4]; motor::DecodedAction actions[4]; Snapshot final[4];
     std::uint64_t weight_sweeps[4]{}; double seconds[4]{};
     for(unsigned mode=0;mode<4;++mode) {
+        std::size_t free_before{},free_after{},total{};
+        check(cudaMemGetInfo(&free_before,&total));
         allocations=0; guarded=true;
         if(tp_m1_audit_begin) tp_m1_audit_begin();
         reset(); consume(prompt); sweeps=0;
@@ -239,6 +241,14 @@ void real(const std::filesystem::path& model,const std::filesystem::path& fixtur
         unsigned candidates[8]{},masks[8*16]{};
         auto begin=std::chrono::steady_clock::now();
         auto append=[&](unsigned token) { check(grammar.advance(token)); sequence[mode].push_back(token); };
+        auto readout=[&](const unsigned* legal) {
+            check(cudaMemcpy(mask_dev.p,legal,16*sizeof(*legal),cudaMemcpyHostToDevice));
+            check(head.execute(reinterpret_cast<const B*>(tx.canonical_frontier().last_hidden),
+                1,mask_dev.p,result.p,nullptr,nullptr));
+            const auto prediction=result.download()[0];
+            require(std::isfinite(prediction.best_logit),"invalid readout");
+            return prediction.token_id;
+        };
         for(unsigned step=0;step<128 && !grammar.is_complete();++step) {
             unsigned length=mode?proposer.propose(sequence[mode],grammar,8,candidates):0;
             if(length>=2) {
@@ -283,21 +293,30 @@ void real(const std::filesystem::path& model,const std::filesystem::path& fixtur
                     },nullptr));
                     for(unsigned i=0;i<r.accepted_len;++i) append(candidates[i]);
                 } else check(tx.abort_transaction());
-                std::cout<<"burst L="<<length<<" accepted="<<r.accepted_len<<" correction="<<r.next_token<<'\n';
-                if(r.accepted_len<length) { require(grammar.is_legal(r.next_token),"illegal correction"); append(r.next_token); consume(std::span(&r.next_token,1)); }
+                if(r.accepted_len<length) {
+                    auto correction=r.next_token;
+                    if(r.accepted_len) {
+                        unsigned legal[16]{};
+                        grammar.legal_mask(legal);
+                        correction=readout(legal);
+                    } else require(std::isfinite(r.next_logit),"invalid burst correction");
+                    std::cout<<"burst L="<<length<<" accepted="<<r.accepted_len<<" correction="<<correction
+                             <<" speculative_correction="<<r.next_token<<'\n';
+                    require(grammar.is_legal(correction),"illegal correction");
+                    append(correction); consume(std::span(&correction,1));
+                } else std::cout<<"burst L="<<length<<" accepted="<<r.accepted_len<<'\n';
                 continue;
             }
             unsigned legal[16]; grammar.legal_mask(legal);
             if(sequence[mode].empty()) { const auto thought=unsigned(lex.local_id(248080)); legal[thought/32]&=~(1u<<(thought%32)); }
-            check(cudaMemcpy(mask_dev.p,legal,sizeof(legal),cudaMemcpyHostToDevice));
-            check(head.execute(reinterpret_cast<const B*>(tx.canonical_frontier().last_hidden),1,mask_dev.p,result.p,nullptr,nullptr));
-            auto prediction=result.download()[0];
-            require(std::isfinite(prediction.best_logit),"invalid readout");
-            append(prediction.token_id); consume(std::span(&prediction.token_id,1));
+            const auto token=readout(legal);
+            append(token); consume(std::span(&token,1));
         }
         m1::sync(); seconds[mode]=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
         const auto dynamic_allocations=tp_m1_audit_end?tp_m1_audit_end():0;
         guarded=false; require(allocations==0 && dynamic_allocations==0,"post-warmup GPU allocations");
+        check(cudaMemGetInfo(&free_after,&total));
+        require(free_before==free_after,"post-warmup VRAM drift");
         require(grammar.is_complete(),"incomplete action");
         check(motor::decode(sequence[mode],lex,actions[mode],1,1,unsigned(prompt.size())));
         std::cout<<"mode="<<mode<<" sequence=";
@@ -310,7 +329,7 @@ void real(const std::filesystem::path& model,const std::filesystem::path& fixtur
         if(mode>=2) require(injected && (mode==2?stats.aborts>0:stats.partial_replays>0),"missing real transaction branch");
         std::cout<<"mode="<<mode<<" tokens="<<sequence[mode].size()<<" weight_sweeps="<<sweeps
                  <<" fast="<<stats.fast_publishes<<" partial="<<stats.partial_replays<<" abort="<<stats.aborts
-                 <<" allocations=0 dynamic_audit="<<(tp_m1_audit_begin?"active":"absent")<<" seconds="<<seconds[mode]<<'\n';
+                 <<" allocations=0 VRAM_delta_bytes=0 dynamic_audit="<<(tp_m1_audit_begin?"active":"absent")<<" seconds="<<seconds[mode]<<'\n';
     }
     for(unsigned mode=1;mode<4;++mode) {
         require(sequence[0]==sequence[mode],"sequential/burst token sequence mismatch");

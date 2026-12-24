@@ -13,6 +13,9 @@ struct StepTelemetry {
     std::uint64_t step_id{}, epoch{}, frame_id{};
     std::uint32_t tape_pos{};
     std::uint64_t decode_weight_sweeps{}, burst_proposals{}, burst_accepted_tokens{};
+    std::uint64_t burst_correction_overrides{};
+    std::uint32_t vision_cache_hits{}, vision_cache_misses{};
+    double action_start_logit{0.0}, thought_start_logit{0.0}, margin_action_minus_thought{0.0};
     double committed_tokens_per_weight_sweep{};
     double capture_preprocess_ms{}, vision_ms{}, prefill_ms{}, decode_ms{}, exec_ms{}, gpu_step_ms{}, total_step_ms{};
     std::vector<abi::TokenId> action_tokens, token_ids;

@@ -12,6 +12,7 @@
 #include "clock/schedule/pipeline_scheduler.hpp"
 #include "clock/transaction/shadow_tx.hpp"
 #include "clock/receipt/receipt_manager.hpp"
+#include <array>
 #include <chrono>
 #include <stdexcept>
 
@@ -46,7 +47,17 @@ struct EngineRuntime::Impl {
     clock::PipelineScheduler pipeline;
     host::CudaEvent stages[3];
     static constexpr std::size_t max_frames=5;
+    static constexpr std::size_t visual_embedding_elements=880*4096;
+    static constexpr std::size_t frame_bytes=1280*720*4;
     host::CudaEvent frame_stages[max_frames][3];
+    struct VisionCacheSlot {
+        std::uint64_t hash{}, last_used{};
+        bool valid=false;
+    };
+    std::array<VisionCacheSlot,max_frames> vision_cache{};
+    std::uint64_t vision_cache_clock{};
+    detail::Buffer<__nv_bfloat16> vision_cache_embeddings;
+    std::vector<unsigned char> vision_cache_frames;
     // Boot warmup queues 1+...+8 rows. Decode recycles staging after each readout.
     static constexpr std::size_t staging_rows=36;
     host::PinnedHostBuffer staging;
@@ -68,7 +79,7 @@ struct EngineRuntime::Impl {
     motor::CompactLexiconReadout head;
     host::PinnedHostBuffer full_head_weights;
     motor::FullVocabularyReadout full_head;
-    detail::Buffer<float> full_logits;
+    detail::Buffer<float> compact_logits, full_logits;
     std::vector<std::string> token_bytes;
     clock::ShadowTransactionManager tx;
     clock::ReceiptManager receipts{64,1};

@@ -1,5 +1,8 @@
 #include "retina/ring/frame_ring.hpp"
 #include "retina/preprocess/frame_preprocess.hpp"
+#ifdef TP_PREPROCESS_AUDIT
+#include "tests/m1_test_utils.hpp"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -8,6 +11,7 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -285,7 +289,7 @@ void test_pixels() {
             cur={cursor_device.p,64*4,9,7,64,48,17,11};
         }
         check(cudaMemcpyAsync(raw.p,host.data(),host.size(),cudaMemcpyHostToDevice,stream.value));
-        PreprocessInput in{raw.p,w,h,pitch,format,cur};
+        PreprocessInput in{raw.p,w,h,pitch,format,cur,ResizeMode::Bilinear};
         require(!preprocess_fp32(in,g,fp.p,g.elements()-1,stream.value), "short output accepted");
         check(preprocess_fp32(in,g,fp.p,g.elements(),stream.value));
         check(preprocess_bf16(in,g,bf.p,g.elements(),stream.value));
@@ -322,7 +326,14 @@ void test_latency() {
     std::vector<unsigned char> source(std::size_t(pitch)*h);
     fill_pattern(source.data(),source.size(),17);
     std::vector<double> latencies;
+#ifdef TP_PREPROCESS_AUDIT
+    m1::audit_self_test();
+    std::optional<m1::AllocationGuard> guard;
+#endif
     for (int i=0;i<110;++i) {
+#ifdef TP_PREPROCESS_AUDIT
+        if (i==10) guard.emplace();
+#endif
         auto start=std::chrono::steady_clock::now();
         FrameLease l; require(ring.begin_produce(l), "benchmark slot unavailable");
         std::memcpy(reinterpret_cast<void*>(l.frame.planes[0]),source.data(),source.size());
@@ -337,6 +348,10 @@ void test_latency() {
         double elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         if (i>=10) latencies.push_back(elapsed);
     }
+#ifdef TP_PREPROCESS_AUDIT
+    guard->finish();
+    std::cout << "Post-warmup GPU allocations=0 VRAM delta bytes=0\n";
+#endif
     std::sort(latencies.begin(),latencies.end()); double mean=0;
     for (double x:latencies) mean+=x/latencies.size();
     auto percentile=[&](double q) { return latencies[std::size_t(std::ceil(q*latencies.size()))-1]; };

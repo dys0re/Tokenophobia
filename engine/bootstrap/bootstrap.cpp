@@ -92,13 +92,14 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
     t.shm_bytes=r.shm.slot_stride()*r.shm.slot_count();
     check(r.pipeline.initialize(t.profile.frame_ring_slots));
     r.pipeline_used.resize(t.profile.frame_ring_slots,false);
-    r.recorded_frame.resize(1280*720*4); r.host_positions.resize(config.max_prompt_tokens);
+    r.recorded_frame.resize(Impl::frame_bytes); r.host_positions.resize(config.max_prompt_tokens);
     r.reset_window();
     if (!config.recorded_replay_only) {
         for (auto& event:r.stages) check(event.create(cudaEventDefault));
         for (auto& frame:r.frame_stages) for (auto& event:frame) check(event.create(cudaEventDefault));
         check(r.staging.allocate(Impl::staging_rows*(sizeof(abi::TokenId)+sizeof(std::int32_t))));
         r.ids.allocate(config.max_prompt_tokens); r.mask.allocate(16); r.result.allocate(1);
+        r.compact_logits.allocate(motor::MotorLexicon::count);
         for (auto& p:r.positions) p.allocate(config.max_prompt_tokens);
         r.embedding.allocate(std::size_t(config.max_prompt_tokens)*4096); r.output.allocate(std::size_t(config.max_prompt_tokens)*4096);
         r.trunk.initialize(r.checkpoint.weights(),int(config.max_prompt_tokens),cortex::trunk::fp8_tape_attention);
@@ -117,8 +118,10 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
         }
         if (config.enable_vision) {
             check(retina::compute_vit_grid(1280,720,r.grid));
-            r.pixels.allocate(1280*720*4); r.patches.allocate(r.grid.elements());
-            r.visual_hidden.allocate(3520*1152); r.visual_embedding.allocate(880*4096);
+            r.pixels.allocate(Impl::frame_bytes); r.patches.allocate(r.grid.elements());
+            r.visual_hidden.allocate(3520*1152); r.visual_embedding.allocate(Impl::visual_embedding_elements);
+            r.vision_cache_embeddings.allocate(Impl::max_frames*Impl::visual_embedding_elements);
+            r.vision_cache_frames.resize(Impl::max_frames*Impl::frame_bytes);
             r.vit.initialize(r.visual_weights.weights()); r.merger.initialize(r.visual_weights.weights());
             check(cudaMemset(r.patches.p,0,r.patches.storage.size()));
             check(r.vit.forward(r.patches.p,r.visual_hidden.p));
@@ -143,7 +146,8 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
                 r.forward_tokens(std::span(warm.data(),n),r.tx.shadow_frontier());
             }
         }
-        check(r.head.execute(reinterpret_cast<__nv_bfloat16*>(r.tx.shadow_frontier().last_hidden),1,nullptr,r.result.p,nullptr,compute));
+        check(r.head.execute(reinterpret_cast<__nv_bfloat16*>(r.tx.shadow_frontier().last_hidden),
+            1,nullptr,r.result.p,r.compact_logits.p,compute));
         if (config.enable_suffix_burst) {
             std::array<abi::TokenId,8> candidates{}; candidates.fill(248079);
             std::array<std::uint32_t,8*16> masks{}; masks.fill(~0u);
@@ -156,7 +160,7 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
                 1,nullptr,r.result.p,r.full_logits.p,compute));
         check(r.tx.abort_transaction()); r.reset_window();
         t.scratch_bytes=r.trunk.workspace_bytes()+r.vit.workspace_bytes()+r.merger.workspace_bytes()+r.head.gpu_scratch_bytes()+512*4;
-        t.scratch_bytes+=r.full_head.gpu_scratch_bytes()+r.full_logits.storage.size();
+        t.scratch_bytes+=r.compact_logits.storage.size()+r.full_head.gpu_scratch_bytes()+r.full_logits.storage.size();
         t.scratch_bytes+=r.ids.storage.size()+r.mask.storage.size()+r.result.storage.size()+r.embedding.storage.size()+r.output.storage.size();
         for (auto& p:r.positions) t.scratch_bytes+=p.storage.size();
         if (config.enable_suffix_burst) {
@@ -164,6 +168,7 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
                 8*sizeof(motor::HeadResult)+8*4+8*16*4+512*4+sizeof(motor::BurstVerifyResult);
         }
         t.scratch_bytes+=r.pixels.storage.size()+r.patches.storage.size()+r.visual_hidden.storage.size()+r.visual_embedding.storage.size();
+        t.scratch_bytes+=r.vision_cache_embeddings.storage.size();
     }
     t.allocated_bytes=t.tape_bytes+t.frontier_bytes+(config.recorded_replay_only?0:t.lexicon_weight_bytes)+t.scratch_bytes+r.visual_weights.allocation_bytes()+r.checkpoint.allocation_bytes();
     // Existing module owners allocate their static workspaces at boot; do not

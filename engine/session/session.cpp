@@ -12,6 +12,19 @@ namespace {
 constexpr abi::TokenId action_start=248077, thought_start=248080, thought_end=248081, im_end=248046;
 constexpr abi::TokenId image_pad=248056, vision_start=248053, vision_end=248054;
 constexpr unsigned image_rows=880, image_width=40, hidden=4096;
+std::uint64_t hash_frame_bytes(FrameBytes frame) {
+    constexpr std::uint64_t prime=1099511628211ull, basis=14695981039346656037ull;
+    std::uint64_t hash[4]{basis,basis,basis,basis};
+    // Fixed-size BGRX frames contain a whole number of these groups.
+    for (std::size_t i=0;i<frame.size();i+=4*sizeof(std::uint64_t)) {
+        std::uint64_t words[4];
+        std::memcpy(words,frame.data()+i,sizeof(words));
+        for (unsigned j=0;j<4;++j) hash[j]=(hash[j]^words[j])*prime;
+    }
+    auto result=basis;
+    for (auto lane:hash) result=(result^lane)*prime;
+    return result;
+}
 abi::MotorState predict(clock::IActuator& actuator,const abi::ActionPacket& packet) {
     auto state=actuator.query_observed_state();
     auto add=[](std::int32_t a,std::int32_t b) { return std::int32_t(std::clamp<std::int64_t>(std::int64_t(a)+b,
@@ -35,7 +48,7 @@ void Session::recover() noexcept {
 }
 std::uint64_t Session::capture(std::span<const unsigned char> raw,bool preprocess,bool await_commit) {
     auto& r=*runtime_.impl_; retina::FrameLease lease;
-    require(raw.size()==1280*720*4,"expected 1280x720 BGRX frame");
+    require(raw.size()==r.frame_bytes,"expected 1280x720 BGRX frame");
     check(r.ring.poll_retirements()); require(r.ring.begin_produce(lease),"FrameRing backpressure");
     std::memcpy(r.shm.slot_ptr(lease.slot_idx),raw.data(),raw.size());
     check(r.ring.publish(lease,1280,720,5120,abi::FrameFormat::BGRX8888,step_id_));
@@ -92,6 +105,7 @@ host::Status Session::reset() {
     try {
         auto& r=*runtime_.impl_;
         r.reset_window();
+        r.vision_cache={};
         check(cudaStreamSynchronize(r.pipeline.compute_stream()));
         return {};
     } catch (const std::exception& e) { recover(); return {host::StatusCode::kInvalidState,e.what()}; }
@@ -121,7 +135,7 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
         require(prompt.size()<=room && max_tokens<=room-prompt.size(),"tape capacity exhausted");
         for (std::size_t i=0;i<frames.size();++i) {
             const std::size_t begin=begins[i], end=begin+image_rows;
-            require(frames[i].size()==r.recorded_frame.size(),"expected 1280x720 BGRX frame");
+            require(frames[i].size()==r.frame_bytes,"expected 1280x720 BGRX frame");
             require(end<=prompt.size() && (!i || begin>=std::size_t(begins[i-1])+image_rows),"image span bounds or ordering");
             if (actuator) require(begin>0 && end<prompt.size() && prompt[begin-1]==vision_start &&
                 prompt[end]==vision_end,"image delimiters");
@@ -145,6 +159,14 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
         auto logical=frontier.tape_pos+frontier.rope.position_delta;
         auto image_base=logical;
         for (auto& axis:coordinates) axis.resize(prompt.size());
+        std::array<bool,EngineRuntime::Impl::max_frames> captured{};
+        // This path passes an empty cursor overlay to preprocess.
+        const bool cache_vision=mode==SessionMode::StatelessWindow;
+        auto& cache=r.vision_cache;
+        auto cache_key=[&](auto slot) { return r.vision_cache_frames.data()+(slot-cache.begin())*r.frame_bytes; };
+        auto cache_embedding=[&](auto slot) {
+            return r.vision_cache_embeddings.p+(slot-cache.begin())*r.visual_embedding_elements;
+        };
         std::size_t frame=0;
         for (std::size_t offset=0;offset<prompt.size();) {
             const auto count=std::min<std::size_t>(r.config.max_prompt_tokens,prompt.size()-offset);
@@ -166,18 +188,52 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
                 const auto stop=std::min(end,next+image_rows);
                 if (i==next) {
                     image_base=logical;
-                    // Finish prior compute before ingress reuses the pixel and patch
-                    // buffers. The visual embedding survives until the next frame.
-                    if (r.pipeline_pending) r.finish_pipeline();
-                    else if (offset || embedded) check(cudaStreamSynchronize(compute));
+                    const auto raw=frames[frame];
+                    auto slot=cache.end();
+                    std::uint64_t hash{};
+                    if (cache_vision) {
+                        hash=hash_frame_bytes(raw);
+                        for (auto entry=cache.begin();entry!=cache.end();++entry) {
+                            // Verify the bytes so even a hash collision cannot change inference.
+                            if (entry->valid && entry->hash==hash &&
+                                std::memcmp(cache_key(entry),raw.data(),raw.size())==0) {
+                                slot=entry;
+                                break;
+                            }
+                        }
+                    }
+                    const bool hit=slot!=cache.end();
                     auto& events=r.frame_stages[frame];
-                    check(cudaEventRecord(events[0].get(),r.pipeline.ingress_stream()));
-                    out.frame_id=capture(frames[frame],true);
+                    // Actuator receipts still need a fresh source frame ID.
+                    if (!hit || actuator) {
+                        // Finish prior compute before ingress reuses pixel and patch buffers.
+                        if (r.pipeline_pending) r.finish_pipeline();
+                        else if (offset || embedded) check(cudaStreamSynchronize(compute));
+                        check(cudaEventRecord(events[0].get(),r.pipeline.ingress_stream()));
+                        out.frame_id=capture(raw,!hit,true);
+                        captured[frame]=true;
+                    }
                     check(cudaEventRecord(events[1].get(),compute));
-                    abi::VisualTokenPlan visual{}; abi::PositionPlan positions{};
-                    check(r.vit.forward(r.patches.p,r.visual_hidden.p,compute));
-                    check(r.merger.forward(r.visual_hidden.p,r.visual_embedding.p,visual,positions,
-                        out.frame_id,int(image_base),compute));
+                    if (hit) {
+                        ++out.vision_cache_hits;
+                        slot->last_used=++r.vision_cache_clock;
+                        check(cudaMemcpyAsync(r.visual_embedding.p,cache_embedding(slot),
+                            r.visual_embedding.storage.size(),cudaMemcpyDeviceToDevice,compute));
+                    } else {
+                        abi::VisualTokenPlan visual{}; abi::PositionPlan positions{};
+                        check(r.vit.forward(r.patches.p,r.visual_hidden.p,compute));
+                        check(r.merger.forward(r.visual_hidden.p,r.visual_embedding.p,visual,positions,
+                            out.frame_id,int(image_base),compute));
+                        if (cache_vision) {
+                            ++out.vision_cache_misses;
+                            slot=std::min_element(cache.begin(),cache.end(),
+                                [](const auto& a,const auto& b) { return a.last_used<b.last_used; });
+                            check(cudaMemcpyAsync(cache_embedding(slot),r.visual_embedding.p,
+                                r.visual_embedding.storage.size(),cudaMemcpyDeviceToDevice,compute));
+                            std::memcpy(cache_key(slot),raw.data(),raw.size());
+                            *slot={hash,++r.vision_cache_clock,true};
+                        }
+                    }
                     check(cudaEventRecord(events[2].get(),compute));
                 }
                 if (!embedded) embed();
@@ -209,12 +265,15 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
             check(grammar.advance(token)); out.action_tokens.push_back(token); out.action_wire+=r.lexicon.text(token);
             out.token_ids.push_back(token);
         };
-        auto readout=[&](motor::IReadoutHead& head,const std::uint32_t* legal=nullptr,float* logits=nullptr) {
+        auto readout=[&](motor::IReadoutHead& head,const std::uint32_t* legal=nullptr,float* logits=nullptr,
+                         std::span<float> host_logits={}) {
             if (legal) check(cudaMemcpyAsync(r.mask.p,legal,16*sizeof(*legal),cudaMemcpyHostToDevice,compute));
             check(head.execute(reinterpret_cast<const __nv_bfloat16*>(frontier.last_hidden),1,
                 legal?r.mask.p:nullptr,r.result.p,logits,compute));
             motor::HeadResult result{};
             check(cudaMemcpyAsync(&result,r.result.p,sizeof(result),cudaMemcpyDeviceToHost,compute));
+            if (!host_logits.empty())
+                check(cudaMemcpyAsync(host_logits.data(),logits,host_logits.size_bytes(),cudaMemcpyDeviceToHost,compute));
             check(cudaStreamSynchronize(compute)); r.staged=0;
             require(std::isfinite(result.best_logit) && result.token_id<motor::MotorLexicon::vocab,"invalid model readout");
             return result.token_id;
@@ -224,11 +283,19 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
             const auto id=r.lexicon.local_id(token);
             require(id>=0,"missing arbitration token");
             legal[id/32]|=1u<<(id%32);
+            return id;
         };
         std::uint32_t first_mask[16]{};
-        set_mask(first_mask,action_start);
-        if (allow_thought) set_mask(first_mask,thought_start);
-        auto first=readout(r.head,first_mask);
+        const auto action_local=set_mask(first_mask,action_start);
+        const auto thought_local=set_mask(first_mask,thought_start);
+        std::array<float,motor::MotorLexicon::count> first_logits;
+        auto first=readout(r.head,first_mask,r.compact_logits.p,first_logits);
+        out.action_start_logit=first_logits[action_local];
+        out.thought_start_logit=first_logits[thought_local];
+        require(std::isfinite(out.action_start_logit) && std::isfinite(out.thought_start_logit),"invalid arbitration logits");
+        out.margin_action_minus_thought=out.action_start_logit-out.thought_start_logit;
+        // Score both starts for telemetry even when only the action may be emitted.
+        if (!allow_thought) first=action_start;
         if (first==thought_start) {
             out.thought_escape=true;
             r.full_head.set_compact_restricted(false);
@@ -290,10 +357,20 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
                     // Replay only the accepted prefix; speculative tape rows beyond
                     // tape_pos remain unreachable and are overwritten on correction.
                     for (unsigned i=0;i<verified.accepted_len;++i) {
-                        append(candidates[i]); r.forward_token(candidates[i]); ++out.decode_weight_sweeps;
+                        append(candidates[i]);
+                        forward(candidates[i]);
                     }
-                    require(std::isfinite(verified.next_logit),"invalid burst correction");
-                    append(verified.next_token); r.forward_token(verified.next_token); ++out.decode_weight_sweeps;
+                    auto correction=verified.next_token;
+                    if (verified.accepted_len!=0) {
+                        std::uint32_t legal[16]{};
+                        grammar.legal_mask(legal);
+                        correction=readout(r.head,legal);
+                        if (correction!=verified.next_token) ++out.burst_correction_overrides;
+                    } else {
+                        require(std::isfinite(verified.next_logit),"invalid burst correction");
+                    }
+                    append(correction);
+                    forward(correction);
                 }
                 out.burst_accepted_tokens+=verified.accepted_len;
                 continue;
@@ -350,7 +427,7 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
         }
         for (std::size_t i=0;i<frames.size();++i) {
             const auto& events=r.frame_stages[i];
-            out.capture_preprocess_ms+=ms(events[0],events[1]);
+            if (captured[i]) out.capture_preprocess_ms+=ms(events[0],events[1]);
             out.vision_ms+=ms(events[1],events[2]);
         }
         out.prefill_ms=std::max(0.0,ms(r.stages[0],r.stages[1])-out.capture_preprocess_ms-out.vision_ms);

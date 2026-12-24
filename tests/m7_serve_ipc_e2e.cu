@@ -1,8 +1,11 @@
 #include "engine/session/serve_ipc.hpp"
 #include <array>
+#include <bit>
 #include <cerrno>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <sstream>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -89,6 +92,20 @@ private:
     }
 };
 
+class TempDirectory {
+public:
+    TempDirectory() {
+        auto pattern=(std::filesystem::temp_directory_path()/"tp-m7-XXXXXX").string();
+        require(mkdtemp(pattern.data())!=nullptr,"mkdtemp failed");
+        path=pattern;
+    }
+    ~TempDirectory() {
+        std::error_code error;
+        std::filesystem::remove_all(path,error);
+    }
+    std::filesystem::path path;
+};
+
 template<class T> void write_array(std::ostream& out,const std::vector<T>& values) {
     out<<'[';
     for (std::size_t i=0;i<values.size();++i) {
@@ -108,9 +125,10 @@ std::vector<std::size_t> image_begins(std::span<const TokenId> prompt) {
     return begins;
 }
 
-std::string step_command(std::span<const TokenId> prompt,const std::filesystem::path& frame,
+std::string step_command(std::span<const TokenId> prompt,std::span<const std::filesystem::path> frames,
     bool stateless=false,bool thought=false,unsigned max_tokens=128) {
     const auto begins=image_begins(prompt);
+    require(begins.size()==frames.size(),"test frame and image span count mismatch");
     std::ostringstream out;
     out<<R"({"cmd":"step")";
     if (stateless) out<<R"(,"mode":"stateless")";
@@ -118,9 +136,9 @@ std::string step_command(std::span<const TokenId> prompt,const std::filesystem::
     if (max_tokens!=128) out<<",\"max_tokens\":"<<max_tokens;
     if (!begins.empty()) {
         out<<",\"frames\":[";
-        for (std::size_t i=0;i<begins.size();++i) {
+        for (std::size_t i=0;i<frames.size();++i) {
             if (i) out<<',';
-            out<<quote(frame.string());
+            out<<quote(frames[i].string());
         }
         out<<"],\"image_pad_begins\":";
         write_array(out,begins);
@@ -131,11 +149,25 @@ std::string step_command(std::span<const TokenId> prompt,const std::filesystem::
     return out.str();
 }
 
+std::string step_command(std::span<const TokenId> prompt,const std::filesystem::path& frame,
+    bool stateless=false,bool thought=false,unsigned max_tokens=128) {
+    return step_command(prompt,std::vector<std::filesystem::path>(image_begins(prompt).size(),frame),
+        stateless,thought,max_tokens);
+}
+
 std::vector<TokenId> image_prompt(std::initializer_list<TokenId> prefix,std::initializer_list<TokenId> suffix) {
     std::vector<TokenId> prompt(prefix);
     prompt.insert(prompt.end(),image_rows,image_pad);
     prompt.insert(prompt.end(),suffix);
     return prompt;
+}
+
+double number(const Json& response,const char* key) {
+    const auto& field=response.at(key);
+    require(field.kind==Json::Number,"expected numeric IPC field");
+    const auto value=std::stod(field.text);
+    require(std::isfinite(value),"nonfinite IPC field");
+    return value;
 }
 
 Json expect_step(const Server& server,const char* name,const std::string& request,std::size_t expected_prompt,std::uint64_t prior_tape) {
@@ -149,9 +181,74 @@ Json expect_step(const Server& server,const char* name,const std::string& reques
         completion==response.at("token_ids").array.size(),"step token count mismatch");
     require(response.at("tape_pos").uint()==prior_tape+prompt+completion,"step tape position mismatch");
     for (auto key:{"capture_ms","vision_ms","prefill_ms","decode_ms","infer_ms","gpu_step_ms","total_step_ms"})
-        require(response.at(key).kind==Json::Number && std::stod(response.at(key).text)>=0,"invalid step timing");
+        require(number(response,key)>=0,"invalid step timing");
     require(response.at("sweeps").uint()>0,"missing weight sweeps");
+    const auto proposals=response.at("burst_proposals").uint();
+    require(response.at("burst_accepted_tokens").uint()<=completion &&
+        response.at("burst_correction_overrides").uint()<=proposals,"invalid burst telemetry");
+    (void)response.at("vision_cache_hits").uint();
+    (void)response.at("vision_cache_misses").uint();
+    require(number(response,"margin_action_minus_thought")==
+        number(response,"action_start_logit")-number(response,"thought_start_logit"),"incorrect arbitration margin");
     return response;
+}
+
+void expect_cache(const Json& response,unsigned hits,unsigned misses) {
+    require(response.at("vision_cache_hits").uint()==hits && response.at("vision_cache_misses").uint()==misses,
+        "unexpected vision cache counts");
+}
+
+void expect_bit_exact(const Json& cached,const Json& cold) {
+    const auto& cached_tokens=cached.at("token_ids").array;
+    const auto& cold_tokens=cold.at("token_ids").array;
+    require(cached_tokens.size()==cold_tokens.size(),"cached completion length changed");
+    for (std::size_t i=0;i<cold_tokens.size();++i)
+        require(cached_tokens[i].uint()==cold_tokens[i].uint(),"cached token changed");
+    for (auto key:{"action_start_logit","thought_start_logit","margin_action_minus_thought"})
+        require(std::bit_cast<std::uint64_t>(number(cached,key))==std::bit_cast<std::uint64_t>(number(cold,key)),
+            "cached arbitration logit changed");
+}
+
+void test_rolling_window(const Server& server,const std::filesystem::path& frame,
+    const std::vector<TokenId>& prompt,const std::vector<TokenId>& extra,std::size_t insert_at) {
+    TempDirectory temp;
+    const auto desktop=tp::engine::read_binary<unsigned char>(frame);
+    require(desktop.size()==1280*720*4,"invalid desktop fixture size");
+    std::array<std::filesystem::path,6> history;
+    history[0]=frame;
+    for (std::size_t i=1;i<history.size();++i) {
+        auto image=desktop;
+        // A visible block near the bottom distinguishes the frame contents.
+        for (std::size_t y=580;y<680;++y)
+            for (std::size_t x=64*i;x<64*(i+1);++x)
+                image[(y*1280+x)*4+2]^=0xff;
+        history[i]=temp.path/("frame-"+std::to_string(i)+".bgrx");
+        std::ofstream file(history[i],std::ios::binary);
+        require(bool(file.write(reinterpret_cast<const char*>(image.data()),image.size())),"test frame write failed");
+    }
+    auto five_frames=prompt;
+    for (unsigned i=1;i<5;++i)
+        five_frames.insert(five_frames.begin()+insert_at,extra.begin(),extra.end());
+
+    const auto inputs=std::span(history);
+    require(server.command(R"({"cmd":"reset"})")==R"({"ok":true})","reset failed");
+    const auto initial=expect_step(server,"stateless five frames initial",
+        step_command(five_frames,inputs.first<5>(),true),five_frames.size(),0);
+    expect_cache(initial,0,5);
+    const auto request=step_command(five_frames,inputs.last<5>(),true);
+    const auto cached=expect_step(server,"stateless five frames rolled",request,five_frames.size(),0);
+    expect_cache(cached,4,1);
+    const auto repeated=expect_step(server,"stateless five frames repeated",request,five_frames.size(),0);
+    expect_cache(repeated,5,0);
+
+    require(server.command(R"({"cmd":"reset"})")==R"({"ok":true})","reset failed");
+    const auto cold=expect_step(server,"stateless five frames cold",request,five_frames.size(),0);
+    expect_cache(cold,0,5);
+    expect_bit_exact(cached,cold);
+    expect_bit_exact(repeated,cold);
+    const auto speedup=number(cold,"vision_ms")/number(cached,"vision_ms");
+    require(speedup>=4.0,"four cache hits did not yield at least a 4x vision speedup");
+    std::cout<<"rolling vision speedup="<<speedup<<" token and arbitration logit bit parity=1\n";
 }
 
 void expect_action(const Json& response,const tp::motor::MotorLexicon& lexicon) {
@@ -191,6 +288,7 @@ int main(int argc,char** argv) {
 
         const auto turn0=expect_step(server,"persistent turn 0",step_command(prompt,frame),prompt.size(),0);
         expect_action(turn0,lexicon);
+        require(turn0.at("burst_proposals").uint()>0,"missing real suffix burst proposal");
         require(turn0.at("thought_escape").text=="false","unexpected thought escape");
 
         require(JsonParser(server.command("{")).parse().at("ok").text=="false","invalid JSON accepted");
@@ -213,7 +311,10 @@ int main(int argc,char** argv) {
             "second visual span must cross the chunk boundary");
         const auto stateless=expect_step(server,"stateless two frames",step_command(two_frames,frame,true),two_frames.size(),0);
         expect_action(stateless,lexicon);
+        expect_cache(stateless,1,1);
         require(stateless.at("thought_escape").text=="false","unexpected thought escape");
+
+        test_rolling_window(server,frame,prompt,extra,begins.front()-1);
 
         // Tokenized with the checkpoint tokenizer. System asks for thought
         // markers before acting. User asks for a brief English description
@@ -227,6 +328,7 @@ int main(int argc,char** argv) {
         const auto end=raw.find(close);
         require(escaped.at("thought_escape").text=="true" && raw.starts_with(open) &&
             end!=std::string::npos && end>open.size(),"missing complete thought");
+        require(number(escaped,"margin_action_minus_thought")<0,"thought escape disagrees with arbitration scores");
         const auto prose=raw.substr(open.size(),end-open.size());
         require(prose.find_first_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")!=std::string::npos &&
             prose.find(' ')!=std::string::npos && prose.find("\xef\xbf\xbd")==std::string::npos &&
@@ -241,12 +343,21 @@ int main(int argc,char** argv) {
         const auto text_only=expect_step(server,"text-only persistent delta",step_command(text_delta,frame,false,false,1),
             text_delta.size(),thought_only.at("tape_pos").uint());
         require(text_only.at("vision_ms").text=="0.000","text-only delta ran vision");
+        expect_cache(text_only,0,0);
+
+        const auto action_only=expect_step(server,"forced action on thought-winning prompt",
+            step_command(thought,frame,true,false,1),thought.size(),0);
+        require(action_only.at("thought_escape").text=="false" &&
+            action_only.at("token_ids").array.front().uint()==action_start &&
+            number(action_only,"margin_action_minus_thought")<0,"disabled thought escape changed arbitration scores or selection");
+        for (auto key:{"action_start_logit","thought_start_logit"})
+            require(action_only.at(key).text==thought_only.at(key).text,"thought gating changed arbitration logit");
 
         require(server.command(R"({"cmd":"quit"})")==R"({"ok":true})","quit failed");
         server.wait_for_exit();
         require(std::stod(turn0.at("total_step_ms").text)<800 && std::stod(turn1.at("total_step_ms").text)<800,
             "persistent turn exceeded 800 ms");
-        std::cout<<"PASS: reset/quit, two persistent turns, two-frame chunked stateless prefill, and thought escape\n";
+        std::cout<<"PASS: persistent and stateless IPC, rolling vision parity, and arbitration telemetry\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr<<"FAIL: "<<e.what()<<'\n';

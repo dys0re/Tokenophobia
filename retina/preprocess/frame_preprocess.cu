@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 namespace tp::retina {
 using tp::host::Status;
 using tp::host::StatusCode;
@@ -30,6 +31,107 @@ Status compute_vit_grid(std::uint32_t w, std::uint32_t h, VitGrid& g) {
     return {};
 }
 namespace {
+constexpr int kDesktopWidth = 1280;
+constexpr int kSourceHeight = 720;
+constexpr int kOutputHeight = 704;
+constexpr int kTaps = 6;
+constexpr int kQ15 = 1 << 15;
+
+struct alignas(16) VerticalFilter {
+    std::int16_t first_row;
+    std::int16_t pad;
+    std::int16_t coeff[kTaps];
+};
+struct VerticalFilters {
+    VerticalFilter rows[kOutputHeight];
+};
+static_assert(sizeof(VerticalFilters) == 11264);
+
+constexpr std::int16_t quantize_q15(double weight) {
+    // Round each signed coefficient independently, with ties to even.
+    const double scaled = weight * kQ15;
+    const int truncated = static_cast<int>(scaled);
+    const double fraction = scaled - truncated;
+    if (fraction > .5 || (fraction == .5 && truncated % 2 != 0)) return truncated + 1;
+    if (fraction < -.5 || (fraction == -.5 && truncated % 2 != 0)) return truncated - 1;
+    return truncated;
+}
+
+constexpr VerticalFilters make_vertical_filters() {
+    VerticalFilters filters {};
+    for (int y = 0; y < kOutputHeight; ++y) {
+        const double center = (90 * y + 1) / 88.0;
+        const int first_row = static_cast<int>(center) - 2;
+        auto& filter = filters.rows[y];
+        filter.first_row = first_row;
+        double weights[kTaps] {};
+        double sum = 0.;
+        for (int k = 0; k < kTaps; ++k) {
+            const int row = first_row + k;
+            if (row < 0 || row >= kSourceHeight) continue;
+            const double delta = center - row;
+            const double t = (delta < 0. ? -delta : delta) * (44.0 / 45.0);
+            if (t < 1.) weights[k] = 1. + t * t * (1.5 * t - 2.5);
+            else if (t < 2.) weights[k] = 2. + t * (-4. + t * (2.5 - .5 * t));
+            sum += weights[k];
+        }
+        for (int k = 0; k < kTaps; ++k) filter.coeff[k] = quantize_q15(weights[k] / sum);
+    }
+    return filters;
+}
+
+// Statically initialized in each CUDA module/context. Launches need no table upload.
+__constant__ const VerticalFilters vertical_filters = make_vertical_filters();
+
+template<class T> __device__ T normalize_q15(int acc) {
+    const float value = float(min(max(acc >> 15, 0), 255));
+    const float normalized = (__fdiv_rn(value, 255.f) - .5f) / .5f;
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) return __float2bfloat16_rn(normalized);
+    else return normalized;
+}
+
+template<class T, bool OverlayCursor>
+__global__ void vertical_bicubic_q15(PreprocessInput in, T* out) {
+    // Each block writes one patch; each thread owns a pixel and both temporal copies.
+    const int patch = blockIdx.x;
+    const int pixel = threadIdx.x;
+    constexpr int blocks_per_row = kDesktopWidth / 32;
+    const int y = (patch / 4 / blocks_per_row) * 32 + (patch % 4 / 2) * 16 + pixel / 16;
+    const int x = (patch / 4 % blocks_per_row) * 32 + (patch % 2) * 16 + pixel % 16;
+    const auto& filter = vertical_filters.rows[y];
+    const bool bgr = in.format == tp::abi::FrameFormat::BGRX8888;
+    const auto* column = in.pixels + x * 4;
+    int acc_r = kQ15 / 2, acc_g = kQ15 / 2, acc_b = kQ15 / 2;
+    #pragma unroll
+    for (int k = 0; k < kTaps; ++k) {
+        const int q = filter.coeff[k];
+        if (q == 0) continue;
+        const int row = min(max(filter.first_row + k, 0), kSourceHeight - 1);
+        const auto* p = column + row * in.pitch;
+        int r = p[bgr ? 2 : 0], g = p[1], b = p[bgr ? 0 : 2];
+        if constexpr (OverlayCursor) {
+            const auto cur = in.cursor;
+            const auto cx = static_cast<long long>(x) - cur.x + cur.hotspot_x;
+            const auto cy = static_cast<long long>(row) - cur.y + cur.hotspot_y;
+            if (cx >= 0 && cx < cur.width && cy >= 0 && cy < cur.height) {
+                const auto* rgba = cur.rgba + std::size_t(cy) * cur.pitch + std::size_t(cx) * 4;
+                const int alpha = rgba[3], background = 255 - alpha;
+                r = (rgba[0] * alpha + r * background + 127) / 255;
+                g = (rgba[1] * alpha + g * background + 127) / 255;
+                b = (rgba[2] * alpha + b * background + 127) / 255;
+            }
+        }
+        acc_r += q * r;
+        acc_g += q * g;
+        acc_b += q * b;
+    }
+    const T r = normalize_q15<T>(acc_r), g = normalize_q15<T>(acc_g), b = normalize_q15<T>(acc_b);
+    auto* dst = out + patch * 1536 + pixel;
+    dst[0] = r;    dst[256] = r;
+    dst[512] = g;  dst[768] = g;
+    dst[1024] = b; dst[1280] = b;
+}
+
 __device__ float sample(PreprocessInput in, int x, int y, int c) {
     int channel = in.format == tp::abi::FrameFormat::BGRX8888 ? 2 - c : c;
     float v = in.pixels[std::size_t(y) * in.pitch + std::size_t(x) * 4 + channel];
@@ -85,8 +187,16 @@ template<class T> Status launch(const PreprocessInput& in, const VitGrid& g, T* 
         in.cursor.pitch < std::size_t(in.cursor.width) * 4 ||
         in.cursor.pitch > std::numeric_limits<std::size_t>::max() / std::size_t(in.cursor.height)))
         return {StatusCode::kInvalidArgument, "invalid cursor geometry"};
-    unsigned blocks = static_cast<unsigned>((std::size_t(g.width) * g.height * 3 + 255) / 256);
-    fused<<<blocks, 256, 0, stream>>>(in, g, out);
+    if (in.resize_mode == ResizeMode::BicubicQ15 && in.width == kDesktopWidth && in.width == g.width &&
+        in.height == kSourceHeight && g.height == kOutputHeight) {
+        if (in.cursor.rgba)
+            vertical_bicubic_q15<T, true><<<g.num_patches, 256, 0, stream>>>(in, out);
+        else
+            vertical_bicubic_q15<T, false><<<g.num_patches, 256, 0, stream>>>(in, out);
+    } else {
+        unsigned blocks = static_cast<unsigned>((std::size_t(g.width) * g.height * 3 + 255) / 256);
+        fused<<<blocks, 256, 0, stream>>>(in, g, out);
+    }
     return Status::cuda(cudaGetLastError(), "fused frame preprocess");
 }
 }
