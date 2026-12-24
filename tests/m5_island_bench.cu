@@ -291,7 +291,7 @@ int main(int argc,char** argv) {
         auto at=select_gdn_island_tile(spec); auto bt=select_motor_island_tile(spec);
         std::cout<<"selected A="<<at.tile_rows<<" B vocab_rows="<<bt.vocab_rows<<" rows_per_pass="<<bt.rows_per_pass<<'\n';
         island_a(spec);
-        const char* model="/home/dry/data/models/OpenSkydive-9B-Single256K-NVFP4";
+        const char* model=argc>2?argv[2]:"/home/dry/data/models/OpenSkydive-9B-Single256K-NVFP4";
         cortex::trunk::CheckpointLoader loader; loader.load(model);
         motor::MotorLexicon lex; check(lex.load(argc>1?argv[1]:"/tmp/m5.tplexicon"));
         check(lex.load_tokenizer(std::string(model)+"/tokenizer.json"));

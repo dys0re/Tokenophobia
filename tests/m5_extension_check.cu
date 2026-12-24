@@ -27,7 +27,8 @@
 
 namespace {
 using namespace tp;
-const std::string model="/home/dry/data/models/OpenSkydive-9B-preview";
+std::string fixture_dir="tests/data";
+std::string model="/home/dry/data/models/OpenSkydive-9B-preview";
 void require(bool b,const std::string& m) { if(!b) throw std::runtime_error(m); }
 void check(const host::Status& s) { require(s.ok(),s.message()); }
 void cu(cudaError_t e) { check(host::Status::cuda(e,"M5 CUDA")); }
@@ -112,7 +113,7 @@ float latency(const std::function<void()>& fn,cudaStream_t stream,int count=100)
     return ms*1000/count;
 }
 void decision_test(cudaStream_t stream) {
-    auto f=fixture("tests/data/m5_decision_ref.bin");
+    auto f=fixture(fixture_dir+"/m5_decision_ref.bin");
     auto w=f.at("weights").as<float>(),b=f.at("bias").as<float>();
     auto hidden=f.at("hidden").as<__nv_bfloat16>();
     auto thresholds=f.at("thresholds").as<float>();
@@ -158,14 +159,14 @@ void decision_test(cudaStream_t stream) {
     check(regression.initialize(w.data(),b.data(),c)); require(regression.descriptor().semantics==c.semantics,"regression descriptor");
 }
 void router_test(cudaStream_t stream) {
-    auto f=fixture("tests/data/m5_router_ref.bin");
+    auto f=fixture(fixture_dir+"/m5_router_ref.bin");
     auto visual=f.at("visual").as<__nv_bfloat16>(),goal=f.at("goal").as<__nv_bfloat16>(),action=f.at("action").as<__nv_bfloat16>();
     auto initial=f.at("state").as<float>(); auto cursor=f.at("cursor").as<float>();
     int time=f.at("time").as<int>()[0];
     Device<__nv_bfloat16> v(visual.size()),g(4096),a(4096);
     v.upload(visual.data()); g.upload(goal.data()); a.upload(action.data());
     Device<float> state(256),reset(256),shadow(256); reset.upload(initial.data());
-    retina::HybridRetinaVisualRouter router; check(router.initialize("tests/data/m5_router_weights.bin"));
+    retina::HybridRetinaVisualRouter router; check(router.initialize(fixture_dir+"/m5_router_weights.bin"));
     require(router.tensor_count()==35,"router weight count");
     abi::FrontierView frontier{}; frontier.router_state=reinterpret_cast<abi::DeviceAddr>(state.p);
     abi::VisualTokenPlan plan{};
@@ -260,7 +261,7 @@ public:
     }
 };
 void mtp_test(cudaStream_t stream) {
-    auto f=fixture("tests/data/m5_mtp_ref.bin");
+    auto f=fixture(fixture_dir+"/m5_mtp_ref.bin");
     cortex::MtpHead corrupt; require(!corrupt.initialize(model+"/config.json") && corrupt.tensor_count()==0,"MTP accepted invalid image");
     cortex::MtpHead mtp; check(mtp.initialize(model+"/model-mtp-preserved.safetensors"));
     require(mtp.tensor_count()==15,"MTP tensor count");
@@ -310,7 +311,9 @@ void mtp_test(cudaStream_t stream) {
     std::cout<<"\n";
 }
 }
-int main() {
+int main(int argc, char** argv) {
+    if(argc>1) model=argv[1];
+    if(argc>2) fixture_dir=argv[2];
     try {
         std::cout<<std::setprecision(12);
         Stream stream;

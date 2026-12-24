@@ -12,7 +12,7 @@
         "CMAKE_CUDA_HOST_COMPILER": "g++-15",
         "TP_BUILD_OFFLINE": "ON",
         "Python3_EXECUTABLE": "$env{HOME}/.venvs/tokenophobia-vllm/bin/python",
-        "TP_PHASE": "3"
+        "TP_PHASE": "4"
       }
     },
     {
@@ -22,7 +22,7 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_CUDA_ARCHITECTURES": "80;89;90;100;120",
-        "TP_PHASE": "3"
+        "TP_PHASE": "4"
       }
     }
   ],
