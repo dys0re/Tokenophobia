@@ -3,7 +3,6 @@
 #include "core/host/handles.hpp"
 #include "cortex/trunk/cortex_trunk.hpp"
 #include "cortex/trunk/embedding.hpp"
-#include "retina/router/visual_router.hpp"
 #include "retina/preprocess/frame_preprocess.hpp"
 #include "retina/merger/spatial_merger.hpp"
 #include "retina/ring/frame_ring.hpp"
@@ -46,8 +45,6 @@ struct EngineRuntime::Impl {
     detail::Buffer<__half> key_scales,value_scales;
     detail::Buffer<unsigned char> bank_memory[2], burst_bank;
     clock::PipelineScheduler pipeline;
-    std::unique_ptr<retina::TemporalAdaptiveRouter> temporal_router;
-    std::vector<abi::TokenId> compact_prompt;
     host::CudaEvent stages[3];
     static constexpr std::size_t max_frames=5;
     static constexpr std::size_t visual_embedding_elements=880*4096;

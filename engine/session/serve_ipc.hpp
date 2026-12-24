@@ -48,7 +48,7 @@ inline const auto& array(const Json& value) {
     return value.array;
 }
 
-inline void step(Session& session,const Json& request,bool router_enabled) {
+inline void step(Session& session,const Json& request) {
     const Json default_mode{Json::String,{},{},"persistent"};
     const Json default_max{Json::Number,{},{},"128"};
     const Json empty{Json::Array,{},{},{}};
@@ -74,37 +74,20 @@ inline void step(Session& session,const Json& request,bool router_enabled) {
             file.peek()==std::char_traits<char>::eof() && !file.bad(),"expected 1280x720 BGRX frame");
         frames.emplace_back(frame);
     }
-    CursorXY cursor;
-    if (router_enabled && request.object.contains("cursor_xy")) {
-        const auto& xy=array(request.at("cursor_xy"));
-        require(xy.size()==2,"cursor_xy requires two coordinates");
-        auto pixel=[](const Json& value,int maximum) {
-            require(value.kind==Json::Number,"numeric cursor coordinate required");
-            const double position=std::stod(value.text);
-            return int(std::clamp(position,0.0,double(maximum)));
-        };
-        cursor={pixel(xy[0],1919),pixel(xy[1],1079)};
-    }
     StepTelemetry out;
     check(session.step_serve(mode=="persistent"?SessionMode::PersistentTape:SessionMode::StatelessWindow,
-        frames,prompt,begins,thought,burst,max_tokens,out,cursor));
+        frames,prompt,begins,thought,burst,max_tokens,out));
     std::cout<<"{\"ok\":true,\"raw_text\":"<<quote(out.raw_text)<<",\"token_ids\":[";
     for (std::size_t i=0;i<out.token_ids.size();++i) {
         if (i) std::cout<<',';
         std::cout<<out.token_ids[i];
     }
     std::cout<<std::fixed<<std::setprecision(3)
-        <<"],\"capture_ms\":"<<out.capture_preprocess_ms<<",\"vision_ms\":"<<out.vision_ms;
-    if (router_enabled) std::cout
-        <<",\"visual_tokens_used\":"<<out.visual_tokens_used
-        <<",\"router_dense_fallback\":"<<(out.router_dense_fallback?"true":"false")
-        <<",\"router_changed_patches\":"<<out.router_changed_patches
-        <<",\"router_ms\":"<<out.router_ms;
-    std::cout
+        <<"],\"capture_ms\":"<<out.capture_preprocess_ms<<",\"vision_ms\":"<<out.vision_ms
         <<",\"prefill_ms\":"<<out.prefill_ms<<",\"decode_ms\":"<<out.decode_ms
-        <<",\"infer_ms\":"<<out.vision_ms+out.router_ms+out.prefill_ms+out.decode_ms
+        <<",\"infer_ms\":"<<out.vision_ms+out.prefill_ms+out.decode_ms
         <<",\"gpu_step_ms\":"<<out.gpu_step_ms<<",\"total_step_ms\":"<<out.total_step_ms
-        <<",\"sweeps\":"<<out.decode_weight_sweeps<<",\"prompt_tokens\":"<<prompt.size()-frames.size()*880+out.visual_tokens_used
+        <<",\"sweeps\":"<<out.decode_weight_sweeps<<",\"prompt_tokens\":"<<prompt.size()
         <<",\"completion_tokens\":"<<out.token_ids.size()<<",\"tape_pos\":"<<out.tape_pos
         <<",\"thought_escape\":"<<(out.thought_escape?"true":"false")
         <<",\"burst_proposals\":"<<out.burst_proposals<<",\"burst_accepted_tokens\":"<<out.burst_accepted_tokens
@@ -115,7 +98,7 @@ inline void step(Session& session,const Json& request,bool router_enabled) {
         <<",\"margin_action_minus_thought\":"<<out.margin_action_minus_thought<<"}\n"<<std::flush;
 }
 
-inline void serve(Session& session,const RuntimeTelemetry& telemetry,bool router_enabled=false) {
+inline void serve(Session& session,const RuntimeTelemetry& telemetry) {
     // Use the same optional external allocation audit as the M4 test.
     const bool audited=std::getenv("TP_REQUIRE_M1_AUDIT")!=nullptr;
     std::size_t free_before{},total{};
@@ -137,7 +120,7 @@ inline void serve(Session& session,const RuntimeTelemetry& telemetry,bool router
             if (command=="reset") {
                 check(session.reset());
                 std::cout<<"{\"ok\":true}\n"<<std::flush;
-            } else if (command=="step") step(session,request,router_enabled);
+            } else if (command=="step") step(session,request);
             else throw std::runtime_error("unknown IPC command");
         } catch (const std::exception& e) {
             std::cerr<<"IPC command failed: "<<e.what()<<'\n';

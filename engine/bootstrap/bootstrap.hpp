@@ -15,9 +15,6 @@ struct EngineConfig {
     // Explicit control-plane-only replay; never substitutes for model inference.
     bool recorded_replay_only = false;
     bool enable_thought_escape = false;
-    std::filesystem::path visual_router_path;
-    std::uint32_t visual_k = 200;
-    bool visual_adaptive = true;
 };
 struct RuntimeTelemetry {
     abi::DeviceSpec device{};

@@ -1,18 +1,16 @@
 // Standalone build (root CMake and all Cortex/ABI contracts unchanged):
 // nvcc -std=c++20 -ccbin g++-15 -arch=native -Xcompiler=-Wall,-Wextra -I.
 // tests/m5_extension_check.cu motor/decision/decision_probe.cu
-// retina/router/visual_router.cu cortex/mtp/mtp_head.cu
+// cortex/mtp/mtp_head.cu
 // cortex/ops/norm/norm_ops.cu cortex/ops/rope/rope_ops.cu
 // motor/readout/readout_head.cu motor/readout/compact_head.cu
 // cortex/ops/bf16/bf16_gemm.cu core/host/device_probe.cpp
 // motor/lexicon/lexicon.cpp motor/grammar/motor_grammar.cpp
-// clock/transaction/shadow_tx.cu -lcublas -lcublasLt -o m5_extension_check
+// -lcublas -lcublasLt -o m5_extension_check
 // Run: flock /tmp/tokenophobia-gpu.lock ./m5_extension_check
 #include "motor/decision/decision_probe.hpp"
-#include "retina/router/visual_router.hpp"
 #include "cortex/mtp/mtp_head.hpp"
 #include "motor/burst/proposal_source.hpp"
-#include "clock/transaction/shadow_tx.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -158,68 +156,6 @@ void decision_test(cudaStream_t stream) {
     motor::DecisionProbeHead regression; c.semantics=abi::ScoreSemantics::Regression;
     check(regression.initialize(w.data(),b.data(),c)); require(regression.descriptor().semantics==c.semantics,"regression descriptor");
 }
-void router_test(cudaStream_t stream) {
-    auto f=fixture(fixture_dir+"/m5_router_ref.bin");
-    auto visual=f.at("visual").as<__nv_bfloat16>(),goal=f.at("goal").as<__nv_bfloat16>(),action=f.at("action").as<__nv_bfloat16>();
-    auto initial=f.at("state").as<float>(); auto cursor=f.at("cursor").as<float>();
-    int time=f.at("time").as<int>()[0];
-    Device<__nv_bfloat16> v(visual.size()),g(4096),a(4096);
-    v.upload(visual.data()); g.upload(goal.data()); a.upload(action.data());
-    Device<float> state(256),reset(256),shadow(256); reset.upload(initial.data());
-    retina::HybridRetinaVisualRouter router; check(router.initialize(fixture_dir+"/m5_router_weights.bin"));
-    require(router.tensor_count()==35,"router weight count");
-    abi::FrontierView frontier{}; frontier.router_state=reinterpret_cast<abi::DeviceAddr>(state.p);
-    abi::VisualTokenPlan plan{};
-    for(int k:{880,200,64}) {
-        state.upload(initial.data());
-        check(router.route(v.p,g.p,a.p,frontier,k,cursor[0],cursor[1],912,time,plan,stream)); cu(cudaStreamSynchronize(stream));
-        require(plan.global_tokens==static_cast<unsigned>(k) && plan.fovea_tokens==4 && plan.total_tokens==static_cast<unsigned>(k+4) &&
-            plan.hidden_dim==4096 && plan.frame_id==912 && plan.embeddings && plan.position_plan,"visual ABI plan");
-        std::vector<float> scores(880); cu(cudaMemcpy(scores.data(),router.salience_scores(),880*4,cudaMemcpyDeviceToHost));
-        auto sc=accuracy(scores,f.at("scores").as<float>()),st=accuracy(state.read(),f.at("state"+std::to_string(k)).as<float>());
-        require(sc.cosine>=.9999 && st.cosine>=.9999,"router score/state accuracy");
-        std::vector<int> indices(k+4); cu(cudaMemcpy(indices.data(),router.selected_indices(),(k+4)*4,cudaMemcpyDeviceToHost));
-        require(indices==f.at("indices"+std::to_string(k)).as<int>(),"router exact topK/fovea indices");
-        abi::PositionPlan pp{}; cu(cudaMemcpy(&pp,reinterpret_cast<void*>(plan.position_plan),sizeof(pp),cudaMemcpyDeviceToHost));
-        auto hostpp=router.positions(); require(std::memcmp(&pp,&hostpp,sizeof(pp))==0 && pp.count==plan.total_tokens,"position plan ABI");
-        std::vector<int> t(k+4),h(k+4),w(k+4);
-        cu(cudaMemcpy(t.data(),reinterpret_cast<void*>(pp.positions_t),(k+4)*4,cudaMemcpyDeviceToHost));
-        cu(cudaMemcpy(h.data(),reinterpret_cast<void*>(pp.positions_h),(k+4)*4,cudaMemcpyDeviceToHost));
-        cu(cudaMemcpy(w.data(),reinterpret_cast<void*>(pp.positions_w),(k+4)*4,cudaMemcpyDeviceToHost));
-        std::vector<__nv_bfloat16> gathered((k+4)*4096);
-        cu(cudaMemcpy(gathered.data(),reinterpret_cast<void*>(plan.embeddings),gathered.size()*2,cudaMemcpyDeviceToHost));
-        for(int i=0;i<k+4;++i) {
-            require(t[i]==time && h[i]==indices[i]/40 && w[i]==indices[i]%40,"original spatial coordinate lost");
-            require(std::memcmp(gathered.data()+i*4096,visual.data()+indices[i]*4096,8192)==0,"router embedding gather");
-        }
-        float us=latency([&] {
-            cu(cudaMemcpyAsync(state.p,reset.p,1024,cudaMemcpyDeviceToDevice,stream));
-            check(router.route(v.p,g.p,a.p,frontier,k,cursor[0],cursor[1],912,time,plan,stream));
-        },stream);
-        std::cout<<"PASS HybridRetinaVisualRouter CONTRACT K="<<k<<" score_cos="<<sc.cosine<<" score_max_abs="<<sc.max_abs
-            <<" state_cos="<<st.cosine<<" state_max_abs="<<st.max_abs<<" us_with_state_reset="<<us<<" exact_indices/coordinates/embeddings=yes\n";
-    }
-    // Corner clipping still yields four distinct cursor-anchor patches.
-    state.upload(initial.data()); check(router.route(v.p,g.p,a.p,frontier,64,1000,-10,913,time,plan,stream)); cu(cudaStreamSynchronize(stream));
-    int edge[4]; cu(cudaMemcpy(edge,router.selected_indices()+64,16,cudaMemcpyDeviceToHost));
-    require(std::vector<int>(edge,edge+4)==std::vector<int>({38,39,78,79}),"edge cursor fovea");
-    state.upload(initial.data());
-    clock::ShadowTransactionManager tx; clock::FrontierBankGeometry geometry{0,0,0,256*sizeof(float)};
-    check(tx.initialize(geometry,{0,0,0,reinterpret_cast<abi::DeviceAddr>(state.p)},
-        {0,0,0,reinterpret_cast<abi::DeviceAddr>(shadow.p)},frontier));
-    check(tx.begin_transaction(stream));
-    check(router.route(v.p,g.p,a.p,tx.shadow_frontier(),64,cursor[0],cursor[1],914,time,plan,stream)); cu(cudaStreamSynchronize(stream));
-    auto mutated=shadow.read(); require(std::memcmp(mutated.data(),initial.data(),1024)!=0,"shadow did not mutate");
-    check(tx.abort_transaction()); auto canonical=state.read();
-    require(tx.canonical_frontier().router_state==frontier.router_state && std::memcmp(canonical.data(),initial.data(),1024)==0,"abort contaminated canonical router state");
-    check(tx.begin_transaction(stream));
-    check(router.route(v.p,g.p,a.p,tx.shadow_frontier(),64,cursor[0],cursor[1],915,time,plan,stream));
-    check(tx.propose(1)); check(tx.verify(1)); check(tx.commit_transaction(1,{},stream)); cu(cudaStreamSynchronize(stream));
-    require(tx.canonical_frontier().router_state==reinterpret_cast<abi::DeviceAddr>(shadow.p) && tx.stats().fast_publishes==1,"router fast publish");
-    require(shadow.read()==mutated,"fast publish changed routed state");
-    canonical=state.read(); require(std::memcmp(canonical.data(),initial.data(),1024)==0,"commit modified old canonical bank");
-    std::cout<<"PASS router transactions: abort bitwise canonical rollback; commit fast-publish\n";
-}
 // Composition-only adapter. Cortex MTP knows neither motor nor grammar. The
 // grammar is copied and advanced locally; proposals never commit model state.
 class MtpProposalSource final : public motor::IProposalSource {
@@ -317,9 +253,9 @@ int main(int argc, char** argv) {
     try {
         std::cout<<std::setprecision(12);
         Stream stream;
-        decision_test(stream); router_test(stream); mtp_test(stream);
+        decision_test(stream); mtp_test(stream);
         cu(cudaStreamSynchronize(stream));
-        std::cout<<"ALL IMPLEMENTED CONTRACT CHECKS PASS. Router original-v62 equivalence remains UNVERIFIED: forward source unavailable.\n";
+        std::cout<<"ALL M5 EXTENSION CHECKS PASS.\n";
         return 0;
     } catch(const std::exception& e) { std::cerr<<"FAIL: "<<e.what()<<"\n"; return 1; }
 }

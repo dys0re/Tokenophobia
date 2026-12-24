@@ -1,24 +1,14 @@
 #!/usr/bin/env python3
 """Offline M5 extension references; run under flock /tmp/tokenophobia-gpu.lock.
 
-Runtime files are little-endian, dependency-free binary records. Router v1 is an
-explicit contract reconstruction, NOT a certified reproduction of the original
-v62 forward: SiLU salience/surprise MLPs, gated goal/action query, softplus surprise
-scale, selected-token mean -> routed_proj, PyTorch GRUCell (r,z,n). Original
-base router forward source is required to certify these choices. The published
-OpenSkydive-9B-v0.1-pre-alpha/scripts/train_skydive_fullft_9b_ddp.py wrapper
-imports the missing hybrid_retina_router module, consumes previous-frame visual
-projections and routed summary, and includes rod/global-token branches. That
-wrapper differs from the requested state-only K-global-plus-4 top-K contract. All 35 real tensors are
-exported; global/background synthetic-token branches are outside this grid-token
-selection contract. MTP is independently evaluated from the real 15 tensors;
+Runtime files are little-endian, dependency-free binary records.
+MTP is evaluated from the 15 checkpoint tensors.
 Gemma/Qwen3.5 offset norms and embedding-first concatenation follow upstream
 vllm/models/qwen3_5/nvidia/mtp.py and fused_pre_fc_norms.py.
 
 Reference format TPM5REF1: u32 count; repeated u32 name_len, name UTF8,
  u32 dtype (0=f32,1=bf16,2=i32,3=u32), u32 rank, u32 dims[rank],
- u64 payload_bytes, payload. Router image TPM5RTR1: u32 count; repeated
- u32 name_len, name, u32 float_count, float32 data (checkpoint insertion order).
+ u64 payload_bytes, payload.
 """
 import argparse
 import json
@@ -28,7 +18,6 @@ import sys
 import warnings
 
 warnings.filterwarnings('ignore', message='The pynvml package is deprecated')
-import numpy as np
 import torch
 import torch.nn.functional as F
 from safetensors import safe_open
@@ -76,51 +65,6 @@ def decision_reference(output):
         'weights': w, 'bias': b, 'hidden': x, 'temperature': torch.tensor([temp]),
         'thresholds': thresholds, 'classes': top.indices[:, 0].int(), 'flags': flags,
         'results': results, 'diagnostics': torch.cat((raw, calibrated, probs), -1)})
-
-
-def router_reference(model, output):
-    ckpt = torch.load(model/'recurrent_router.pt', map_location='cpu', weights_only=True)
-    assert ckpt['router_version'] == 'v62_hybrid_retina'
-    w = ckpt['state_dict']
-    assert len(w) == 35 and all(t.dtype == torch.float32 for t in w.values())
-    assert (ckpt['hidden_dim'], ckpt['state_dim']) == (4096, 256)
-    assert ckpt['meta']['cursor_anchor_patches'] == 4
-    with (output/'m5_router_weights.bin').open('wb') as f:
-        f.write(b'TPM5RTR1'+struct.pack('<I', len(w)))
-        for name, t in w.items():
-            name = name.encode()
-            f.write(struct.pack('<I', len(name))+name+struct.pack('<I', t.numel()))
-            f.write(t.contiguous().numpy().tobytes())
-    torch.manual_seed(5104)
-    visual = torch.randn(880, 4096).to(BF)
-    goal, action = torch.randn(4096).to(BF), torch.randn(4096).to(BF)
-    state = torch.randn(256)*.15
-    ln = lambda x, p: F.layer_norm(x.float(), (x.shape[-1],), w[p+'.weight'], w[p+'.bias'], 1e-5)
-    linear = lambda x, p: F.linear(x, w[p+'.weight'], w.get(p+'.bias'))
-    vp = linear(ln(visual, 'vis_norm'), 'vis_proj')
-    context = linear(ln(goal, 'goal_norm'), 'goal_proj') + linear(ln(action, 'act_norm'), 'act_proj')
-    query = linear(ln(state, 'state_to_query.0'), 'state_to_query.1') + w['gate_alpha'].sigmoid()*context
-    base = linear(F.silu(linear(vp, 'salience_head.0')), 'salience_head.2').flatten()
-    trip = torch.cat((linear(vp, 'surprise_in'), linear(query, 'surprise_in').expand(880, -1),
-                      linear(context, 'surprise_in').expand(880, -1)), -1)
-    surprise = linear(F.silu(linear(trip, 'surprise_mlp.0')), 'surprise_mlp.2').flatten()
-    score = base + (vp*query).sum(-1)/16 + F.softplus(w['surprise_scale'])*surprise
-    result = {'visual': visual, 'goal': goal, 'action': action, 'state': state, 'scores': score,
-              'cursor': torch.tensor([19.25, 10.75]), 'time': torch.tensor([37], dtype=torch.int32)}
-    for k in (880, 200, 64):
-        indices = torch.arange(880) if k == 880 else torch.argsort(score, descending=True, stable=True)[:k]
-        avg = visual[indices].float().mean(0)
-        inp = torch.cat((linear(avg, 'routed_proj'), context))
-        gi = F.linear(inp, w['gru.weight_ih'], w['gru.bias_ih'])
-        gh = F.linear(state, w['gru.weight_hh'], w['gru.bias_hh'])
-        ir, iz, inn = gi.chunk(3); hr, hz, hn = gh.chunk(3)
-        r, z = (ir+hr).sigmoid(), (iz+hz).sigmoid()
-        new = (1-z)*(inn+r*hn).tanh()+z*state
-        selected = torch.cat((indices, torch.tensor([419, 420, 459, 460])))
-        result[f'indices{k}'] = selected.int()
-        result[f'state{k}'] = new
-    write_records(output/'m5_router_ref.bin', result)
-    print('Router: real 35 tensors; reference implements documented contract reconstruction (original v62 source unavailable).', flush=True)
 
 
 def mtp_reference(model, output):
@@ -193,7 +137,6 @@ def main():
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     decision_reference(args.output)
-    router_reference(args.model, args.output)
     mtp_reference(args.model, args.output)
 
 

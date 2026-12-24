@@ -33,7 +33,6 @@ RuntimeTelemetry EngineRuntime::inspect(const EngineConfig& config) {
     return t;
 }
 void EngineRuntime::Impl::reset_window() {
-    if (temporal_router) temporal_router->reset();
     recorded_state=false;
     auto meta=tx.canonical_frontier();
     meta.tape_pos=0; meta.rope={}; meta.grammar_state=0;
@@ -129,17 +128,6 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
             check(r.vit.forward(r.patches.p,r.visual_hidden.p));
             abi::VisualTokenPlan v{}; abi::PositionPlan p{};
             check(r.merger.forward(r.visual_hidden.p,r.visual_embedding.p,v,p));
-            if (!config.visual_router_path.empty()) {
-                r.compact_prompt.reserve(t.profile.max_tape_len);
-                r.temporal_router=std::make_unique<retina::TemporalAdaptiveRouter>();
-                check(r.temporal_router->initialize(config.visual_router_path.string()));
-                retina::TemporalVisualPlan warmup;
-                for (int pass=0;pass<2;++pass) {
-                    check(r.temporal_router->route_frame(r.visual_embedding.p,960,540,config.visual_k,false,warmup,nullptr));
-                    r.temporal_router->commit();
-                }
-                r.temporal_router->reset();
-            }
         }
         check(cudaMemset(r.embedding.p,0,r.embedding.storage.size()));
         for (std::uint32_t i=0;i<config.max_prompt_tokens;++i) r.host_positions[i]=int(i);
