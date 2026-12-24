@@ -3,8 +3,9 @@
 #include <cstdint>
 
 namespace tp::cortex::scan {
-// Configurable 32/64-token overflow-free WY scan. Scratch must be disjoint and
-// float-aligned. State may alias initial_state. No execution-time allocation.
+// Configurable 32/64-token WY scan with double-precision cumulative log
+// decays. Scratch holds the chunk factors, state snapshots, and update tiles.
+// Scratch must be disjoint and float-aligned. State may alias initial_state.
 std::size_t workspace_bytes(gdn::Shape shape, int chunk_size = 32);
 tp::host::Status chunkwise(const gdn::Sequence& input, float* output, float* final_state,
     void* workspace, std::size_t bytes, int chunk_size = 32,

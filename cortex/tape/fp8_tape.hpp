@@ -25,6 +25,9 @@ struct TapeAttentionWorkspace { void* data; std::size_t bytes; };
 // allocation must be float aligned. No launch function allocates or synchronizes.
 std::size_t tape_gqa_workspace_bytes(const abi::DeviceSpec&, std::uint32_t max_q_len,
                                     std::uint32_t max_context_len);
+// Query and output layout is [q_len,16,256]. Query row i can attend through
+// position q_start_pos+i. Prefill uses CTA-local tiles; decode uses the supplied
+// workspace for split reductions when needed.
 host::Status tape_gqa_attention_bf16(const abi::TapeView&, const abi::DeviceSpec&,
     TapeAttentionWorkspace, std::uint32_t layer, const __nv_bfloat16* q,
     __nv_bfloat16* out, std::uint32_t q_len, std::uint32_t q_start_pos,

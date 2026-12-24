@@ -15,6 +15,7 @@ struct GdnStateIsland {
     cortex::gdn::Weight conv_weight{}, norm_weight{};
     float *final_tail{}, *final_state{}, *output{};
     float eps{1e-6f};
+    bool bf16_conv_boundary{false};  // Round activated Q/K/V and the raw tail as in the trunk.
 };
 host::Status gdn_state_island(const GdnStateIsland&, GdnIslandTileConfig,
                             cudaStream_t stream = nullptr);

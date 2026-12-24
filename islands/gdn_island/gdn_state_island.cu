@@ -14,8 +14,13 @@ __device__ float conv(const GdnStateIsland& x,int c,bool write) {
     float current=x.qkv[c], sum=0;
     for(int j=0;j<3;++j) sum=__fadd_rn(sum,__fmul_rn(w[j],weight(x.conv_weight,4*c+j)));
     sum=__fadd_rn(sum,__fmul_rn(current,weight(x.conv_weight,4*c+3)));
-    if(write) { x.final_tail[c]=w[1]; x.final_tail[8192+c]=w[2]; x.final_tail[16384+c]=current; }
-    return sum*device::sigmoid(sum);
+    if(write) {
+        x.final_tail[c]=x.bf16_conv_boundary ? __bfloat162float(__float2bfloat16_rn(w[1])) : w[1];
+        x.final_tail[8192+c]=x.bf16_conv_boundary ? __bfloat162float(__float2bfloat16_rn(w[2])) : w[2];
+        x.final_tail[16384+c]=x.bf16_conv_boundary ? __bfloat162float(__float2bfloat16_rn(current)) : current;
+    }
+    float activated=sum*device::sigmoid(sum);
+    return x.bf16_conv_boundary ? __bfloat162float(__float2bfloat16_rn(activated)) : activated;
 }
 template<int Rows> __global__ void state_kernel(GdnStateIsland x) {
     __shared__ float q[128],k[128],v[128],o[128],tile[128*Rows];
