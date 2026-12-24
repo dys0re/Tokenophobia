@@ -3,7 +3,8 @@
 Tokenophobia is a model-specialized C++20/CUDA inference and transaction runtime
 for OpenSkydive-9B. It implements a 32-layer hybrid GDN/attention trunk, FP8 KV
 tape, vision encoder, compact action readout, and speculative action transactions.
-Python is used offline for checkpoint preparation and independent test references.
+Python handles offline checkpoint preparation, independent test references and
+the external OSWorld harness. The inference server runs in C++/CUDA.
 
 The dependency layers run from `core/abi`, host/device utilities and `arena`,
 through `cortex/ops`, model kernels, `retina`, and `motor`, to `clock` and the
@@ -59,6 +60,30 @@ Some older Python regression tests still use the recorded local checkpoint paths
 | [M4](M4_VERIFICATION.md) | Suffix burst, graph/pipeline checks, 10,000-step control replay | 27/27 |
 | [M5](M5_VERIFICATION.md) | Delta ablation, local islands, three extension contracts | 31/31 |
 | [M6](M6_VERIFICATION.md) | Production projection, sequence and vision engines, warmed Product-923 | 34/34 |
+| [M7](M7_VERIFICATION.md) | Persistent and stateless IPC, real three-task OSWorld evaluation | 2/2 targeted |
+
+## M7 live OSWorld results
+
+On the RTX 5060 Ti, persistent tape finished the three task loops in 156.94 s
+and passed two official checks. It repeated clicks through the step limit,
+including 21 clicks on the Ubuntu switch. Fair-5 stopped cleanly on Ubuntu
+and failed both Chrome tasks. Both modes missed Chrome light mode.
+
+| Backend | Do Not Disturb | Light mode | Password manager | Pass | Steps | Inference (s) | Wall (s) | Step P50 (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Tokenophobia persistent | 1 | 0 | 1 | 2/3 | 105 | 90.48677 | 156.94 | 1401.56 |
+| Tokenophobia Fair-5 stateless | 1 | 0 | 0 | 1/3 | 88 | 276.59591 | 334.49 | 3786.92 |
+| vLLM 0.35.0 | 1 | 1 | 1 | 3/3 | 66 | 171.79766 | 212.27 | 3185.88 |
+| SGLang 1.0.1 | 0 | 0 | 1 | 1/3 | 85 | 232.02893 | 283.31 | 3266.33 |
+
+`tp_engine --mode serve-ipc --enable-thought` served both live runs with no
+post-action settle sleep. Fair-5 rebuilt up to five JPEG frames per step.
+The archived baselines used 45 ms settling and client-side streaming timers.
+Tokenophobia inference sums engine vision, prefill and decode. The step
+and wall columns include VM interaction. All six live trajectories differed
+from vLLM on step 1. See [M7 verification](M7_VERIFICATION.md) for the aligned
+actions, timing breakdowns, protocol fixes, evaluator limits and run commands.
+Repack older motor lexicons to include space-prefixed protocol keys.
 
 ## Product-923 Session latency
 
@@ -97,5 +122,6 @@ production Session. Island A fuses convolution/GDN/norm and does not fuse the
 separate delta journal. Router checks use 35 real checkpoint tensors against an
 explicit reconstructed contract; equivalence to the unavailable original v62
 forward remains unverified. DecisionProbe uses synthetic linear weights, and MTP
-uses 15 preserved real tensors. No OSWorld success rate, physical desktop
-actuation, full-model P1 speedup or measured Nsight DRAM reduction is claimed.
+uses 15 preserved real tensors. M7 covers only three selected OSWorld tasks.
+Physical desktop actuation, full-model P1 speedup and Nsight DRAM reduction
+remain unverified.

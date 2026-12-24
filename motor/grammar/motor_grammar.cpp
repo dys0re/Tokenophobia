@@ -36,7 +36,9 @@ bool MotorGrammar::character(State& s,char c) const {
     }
     if(s.phase!=Phase::Slices) return false;
     if(c==' ') {
-        if(s.key.empty() || canonical_motor_key(s.key).empty()) return false;
+        // OpenSkydive also emits a space-prefixed first key after action_sep
+        // (e.g. the single BPE token " LB"). Require a key after any space.
+        if(s.after_space || (!s.key.empty() && canonical_motor_key(s.key).empty())) return false;
         s.key.clear(); s.after_space=true; return true;
     }
     if(c>='A'&&c<='Z') c=char(c-'A'+'a');

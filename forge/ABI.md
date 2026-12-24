@@ -185,6 +185,8 @@ not IEEE FP16 values. Bytes 128–255 are zero. Total file size is 5,189,888 byt
 Rows are ordered by ascending global ID. Mandatory native protocol and
 contextual BPE tokens are selected by the frozen corpus in `pack/lexicon.py`,
 then filled with the smallest unused valid tokenizer IDs up to exactly 512.
+M7 adds the case-sensitive OpenSkydive slice keys both standalone and after
+a space. Repack older lexicons to include merged mouse and keyboard tokens.
 
 ## Shared manifest/weights ObjectHeader
 

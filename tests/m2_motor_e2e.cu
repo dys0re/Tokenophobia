@@ -112,6 +112,7 @@ std::vector<std::array<unsigned,16>> host_tests(const MotorLexicon& lex,const Pi
     std::cout<<"PASS Test 1: real lexicon CRC32, corruption rejection, 512/512 BF16 rows, byte-level tokenizer\n";
     const std::string start="<|action_start|>", sep="<|action_sep|>", end="<|action_end|>";
     std::vector<std::string> packets={start+"-120 45 -3"+sep+"LB"+sep+"LB"+sep+sep+"Ctrl A"+sep+"Enter"+sep+end,
+        start+"0 0 0"+sep+" LB"+sep+" Ctrl A"+sep+sep+" Enter"+sep+sep+" RB"+end,
         start+"0 0 0"+sep+sep+sep+sep+sep+sep+end,
         start+"+10000 -10000 +120"+sep+"RB MB"+sep+"F1 F12"+sep+"RAlt RCtrl RShift"+sep+"Zero Nine"+sep+"; = , - . / ` [ \\ ] '"+sep+"Caps Escape Space"+end};
     std::string all;
@@ -129,6 +130,8 @@ std::vector<std::array<unsigned,16>> host_tests(const MotorLexicon& lex,const Pi
         start+"0 0 0"+sep+sep+sep+sep+sep+sep+sep+end,
         start+"0 0 0"+sep+"NotAKey"+sep+sep+sep+sep+sep+end,
         start+"0 0 0"+sep+"Ctrl "+sep+sep+sep+sep+sep+end,
+        start+"0 0 0"+sep+" "+sep+sep+sep+sep+sep+end,
+        start+"0 0 0"+sep+"  LB"+sep+sep+sep+sep+sep+end,
         start+"0 0 0"+sep+"F13"+sep+sep+sep+sep+sep+end,
         end,"0",start+"+"+sep, start+"0 0 0"+sep+"C"+sep};
     for(const auto& wire:invalid) {

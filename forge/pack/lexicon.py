@@ -11,7 +11,14 @@ MAGIC = b'TPLEXIC\0'
 LEXICON_HEADER = struct.Struct('<IIIIQQQQ16s')
 SPECIAL_TOKENS = {'<|action_start|>': 248077, '<|action_end|>': 248078,
                   '<|action_sep|>': 248079, '<|thought_start|>': 248080, '<|thought_end|>': 248081}
-# Include both standalone and contextual spellings; merged BPE tokens matter.
+# OpenSkydive emits case-sensitive names directly after a slice separator
+# or after a space in a chord. Individual ASCII letters cannot substitute
+# for the corresponding merged BPE rows during greedy readout.
+SLICE_KEYS = (
+    'LB RB MB Zero One Two Three Four Five Six Seven Eight Nine '
+    'Caps Esc Alt Ctrl Shift RAlt RCtrl RShift Space Tab Backspace Enter '
+    'PrintScreen Insert Delete Home End PageUp PageDown Left Up Right Down'
+).split() + list("ABCDEFGHIJKLMNOPQRSTUVWXYZ;=,-./`[\\]'") + [f'F{i}' for i in range(1, 13)]
 KEY_NAMES = ('dx dy wheel S0 S1 S2 S3 S4 S5 left right middle click double_click '
              'button buttons key keys ctrl alt shift super meta enter escape space tab '
              'backspace delete home end pageup pagedown up down insert '
@@ -20,6 +27,7 @@ KEY_NAMES = ('dx dy wheel S0 S1 S2 S3 S4 S5 left right middle click double_click
              'Caps_Lock Num_Lock Print Scroll_Lock Pause KP_Enter').split()
 PROTOCOL_CORPUS = [chr(i) for i in range(32, 127)] + ['\t', '\n', '\r']
 PROTOCOL_CORPUS += KEY_NAMES + [' ' + key for key in KEY_NAMES]
+PROTOCOL_CORPUS += SLICE_KEYS + [' ' + key for key in SLICE_KEYS]
 PROTOCOL_CORPUS += [f'F{i}' for i in range(1, 25)]
 PROTOCOL_CORPUS += [f'<|action_start|>{x} {y} {w}<|action_sep|>{s}:{key}<|action_end|>'
                     for x, y, w in [('-123', '+45', '0'), ('0', '0', '-1')]

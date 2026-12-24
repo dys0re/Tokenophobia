@@ -129,7 +129,10 @@ def check_compact_lexicon_o0(case, catalog, tmp_path):
     assert catalog.tensors['lm_head.weight'].nbytes == 1940 * MIB
     assert catalog.tensors['lm_head.weight'].nbytes // lexicon.weight_bytes == 485
     tokenizer = Tokenizer.from_file(str(catalog.model_dir / 'tokenizer.json'))
-    for text in PROTOCOL_CORPUS:
+    # Exercise actual wire spellings independently of the selection corpus.
+    wire = ('<|action_start|>0 0 0<|action_sep|>LB<|action_sep|>RB<|action_sep|>MB'
+            '<|action_sep|>Ctrl A<|action_sep|>Shift One<|action_sep|>Enter<|action_end|>')
+    for text in [*PROTOCOL_CORPUS, wire, ' LB', ' RB', ' MB', 'Alt Tab', 'Esc', 'Ctrl Shift S']:
         for token_id in tokenizer.encode(text, add_special_tokens=False).ids:
             assert lexicon.global_to_local[token_id] >= 0, text
     for text, global_id in SPECIAL_TOKENS.items():
