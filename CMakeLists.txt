@@ -249,6 +249,13 @@ if(TP_PHASE GREATER_EQUAL 3)
     target_link_options(tp_m4_graph_e2e PRIVATE -Wl,--wrap=cudaMalloc -Wl,--wrap=cudaFree)
     add_test(NAME tp_m4_graph_e2e COMMAND tp_m4_graph_e2e)
     set_tests_properties(tp_m4_graph_e2e PROPERTIES RESOURCE_LOCK tp_gpu TIMEOUT 900)
+    add_executable(tp_m7_serve_ipc_e2e tests/m7_serve_ipc_e2e.cu)
+    target_link_libraries(tp_m7_serve_ipc_e2e PRIVATE tp_motor ${CMAKE_DL_LIBS})
+    target_compile_options(tp_m7_serve_ipc_e2e PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>
+      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+    set_target_properties(tp_m7_serve_ipc_e2e PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+    add_dependencies(tp_m7_serve_ipc_e2e tp_engine)
     if(TP_BUILD_OFFLINE)
       # Reuse the independent M2 setup: it already emits the compact lexicon,
       # text prompt, and full 880-row multimodal prompt required by M4.
@@ -259,15 +266,17 @@ if(TP_PHASE GREATER_EQUAL 3)
       foreach(target tp_m4_burst_e2e tp_m4_engine_e2e)
         target_link_options(${target} PRIVATE -Wl,--wrap=cudaMalloc -Wl,--wrap=cudaFree)
       endforeach()
+      add_test(NAME tp_m7_serve_ipc_e2e COMMAND tp_m7_serve_ipc_e2e "$<TARGET_FILE:tp_engine>"
+        "${TP_MODEL_DIR}" "${PROJECT_BINARY_DIR}/gate2" "${PROJECT_SOURCE_DIR}/tests/data/m3_desktop.bgrx")
       add_test(NAME tp_m4_burst_e2e COMMAND tp_m4_burst_e2e "${TP_MODEL_DIR}" "${PROJECT_BINARY_DIR}/gate2")
       add_test(NAME tp_m4_engine_e2e COMMAND tp_m4_engine_e2e "${TP_MODEL_DIR}"
         "${PROJECT_BINARY_DIR}/gate2" "${PROJECT_SOURCE_DIR}/tests/data/m3_desktop.bgrx")
       add_test(NAME tp_engine_replay_10k COMMAND tp_engine --mode replay-10k
         --lexicon "${PROJECT_BINARY_DIR}/gate2/motor.tplexicon" --tokenizer "${TP_MODEL_DIR}/tokenizer.json")
-      set_tests_properties(tp_m4_burst_e2e tp_m4_engine_e2e tp_engine_replay_10k PROPERTIES
+      set_tests_properties(tp_m4_burst_e2e tp_m4_engine_e2e tp_m7_serve_ipc_e2e tp_engine_replay_10k PROPERTIES
         FIXTURES_REQUIRED m2_goldens RESOURCE_LOCK tp_gpu TIMEOUT 3600)
       # Resolve optional audit hooks with dlsym; no offline/test library enters the runtime DAG.
-      set_tests_properties(tp_m4_burst_e2e tp_m4_graph_e2e tp_m4_engine_e2e tp_engine_replay_10k PROPERTIES
+      set_tests_properties(tp_m4_burst_e2e tp_m4_graph_e2e tp_m4_engine_e2e tp_m7_serve_ipc_e2e tp_engine_replay_10k PROPERTIES
         ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:tp_m1_allocation_audit>;TP_REQUIRE_M1_AUDIT=1")
     endif()
     foreach(target tp_m4_burst_e2e tp_m4_graph_e2e tp_m4_engine_e2e)

@@ -14,6 +14,7 @@ struct EngineConfig {
     bool enable_suffix_burst = true;
     // Explicit control-plane-only replay; never substitutes for model inference.
     bool recorded_replay_only = false;
+    bool enable_thought_escape = false;
 };
 struct RuntimeTelemetry {
     abi::DeviceSpec device{};

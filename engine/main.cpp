@@ -1,22 +1,24 @@
-#include "engine/session/report.hpp"
+#include "engine/session/serve_ipc.hpp"
 #include <map>
 int main(int argc,char** argv) {
     try {
         using namespace tp; using namespace engine; using detail::check; using detail::require;
         std::map<std::string,std::string> args;
         for (int i=1;i<argc;++i) {
-            std::string key=argv[i]; if(key=="--info") args[key]="";
+            std::string key=argv[i]; if(key=="--info" || key=="--enable-thought") args[key]="";
             else { require(i+1<argc,"missing CLI value"); require(key=="--mode" || key=="--model" || key=="--lexicon" || key=="--tokenizer" || key=="--prompt" || key=="--frame","unknown CLI option"); args[key]=argv[++i]; }
         }
         if (args.contains("--info")) { print_runtime(EngineRuntime::inspect()); return 0; }
         EngineConfig config; config.model_dir=args["--model"]; config.lexicon_path=args["--lexicon"]; config.tokenizer_path=args["--tokenizer"];
         const auto mode=args["--mode"];
-        require(mode=="smoke" || mode=="replay-10k","usage: tp_engine --info | --mode smoke --model DIR --lexicon FILE --prompt U32 --frame BGRX | --mode replay-10k --lexicon FILE --tokenizer JSON");
+        require(mode=="smoke" || mode=="replay-10k" || mode=="serve-ipc","usage: tp_engine --info | --mode smoke --model DIR --lexicon FILE --prompt U32 --frame BGRX | --mode replay-10k --lexicon FILE --tokenizer JSON | --mode serve-ipc --model DIR --lexicon FILE [--tokenizer JSON] [--enable-thought]");
+        config.enable_thought_escape=args.contains("--enable-thought");
         config.recorded_replay_only=mode=="replay-10k"; config.enable_vision=!config.recorded_replay_only;
         std::vector<abi::TokenId> prompt;
-        if (mode=="smoke") { prompt=read_binary<abi::TokenId>(args["--prompt"]); config.max_prompt_tokens=std::max(config.max_prompt_tokens,std::uint32_t(prompt.size())); }
+        if (mode=="smoke") prompt=read_binary<abi::TokenId>(args["--prompt"]);
         if (tp_m1_audit_begin && tp_m1_audit_end) audit_positive_control();
         EngineRuntime runtime(config); Session session(runtime,mode=="smoke"?SessionMode::StatelessWindow:SessionMode::PersistentTape);
+        if (mode=="serve-ipc") { ipc::serve(session); return 0; }
         clock::MockActuator actuator;
         if (mode=="smoke") {
             auto raw=read_binary<unsigned char>(args["--frame"]);

@@ -1,4 +1,4 @@
-#include "engine/bootstrap/runtime_internal.hpp"
+#include "engine/bootstrap/serve_assets.hpp"
 #include "arena/residency/solver.hpp"
 #include "core/host/device_probe.hpp"
 #include <algorithm>
@@ -61,10 +61,14 @@ void EngineRuntime::Impl::finish_pipeline() {
 }
 EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<Impl>()) {
     auto& r=*impl_; r.config=config; r.telemetry=inspect(config); auto& t=r.telemetry;
-    require(config.max_prompt_tokens>0 && config.max_prompt_tokens<=t.profile.max_tape_len,"invalid prompt capacity");
+    require(config.max_prompt_tokens>0 && config.max_prompt_tokens<=std::min(1024u,t.profile.max_tape_len),"invalid prompt capacity");
     require(!config.lexicon_path.empty(),"lexicon path required");
     const auto tokenizer=config.tokenizer_path.empty()?config.model_dir/"tokenizer.json":config.tokenizer_path;
     check(r.lexicon.load(config.lexicon_path.string())); check(r.lexicon.load_tokenizer(tokenizer.string()));
+    if (config.enable_thought_escape) {
+        require(!config.recorded_replay_only,"thought escape requires model inference");
+        r.token_bytes=load_token_bytes(tokenizer);
+    }
     t.lexicon_weight_bytes=r.lexicon.weights.size()*2;
     if (!config.recorded_replay_only) {
         require(!config.model_dir.empty(),"model directory required");
@@ -92,12 +96,19 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
     r.reset_window();
     if (!config.recorded_replay_only) {
         for (auto& event:r.stages) check(event.create(cudaEventDefault));
+        for (auto& frame:r.frame_stages) for (auto& event:frame) check(event.create(cudaEventDefault));
         check(r.staging.allocate(Impl::staging_rows*(sizeof(abi::TokenId)+sizeof(std::int32_t))));
         r.ids.allocate(config.max_prompt_tokens); r.mask.allocate(16); r.result.allocate(1);
         for (auto& p:r.positions) p.allocate(config.max_prompt_tokens);
         r.embedding.allocate(std::size_t(config.max_prompt_tokens)*4096); r.output.allocate(std::size_t(config.max_prompt_tokens)*4096);
         r.trunk.initialize(r.checkpoint.weights(),int(config.max_prompt_tokens),cortex::trunk::fp8_tape_attention);
         check(r.head.initialize(r.lexicon,8));
+        if (config.enable_thought_escape) {
+            load_pinned_head(config.model_dir,r.full_head_weights);
+            check(r.full_head.initialize(r.lexicon,static_cast<const __nv_bfloat16*>(r.full_head_weights.data()),
+                abi::ResidencyPolicy::CompactOnly,1,true));
+            if (r.lexicon.local_id(248046)<0) r.full_logits.allocate(motor::MotorLexicon::vocab);
+        }
         if (config.enable_suffix_burst) {
             require(config.max_prompt_tokens>=8,"suffix burst requires at least eight token slots");
             r.burst_bank.allocate(bank_bytes);
@@ -140,8 +151,12 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
             check(r.verifier.verify(r.head,reinterpret_cast<const __nv_bfloat16*>(r.tx.shadow_frontier().last_hidden),
                 r.output.p,candidates.data(),masks.data(),8,8,verified,r.pipeline.compute_stream()));
         }
+        if (config.enable_thought_escape)
+            check(r.full_head.execute(reinterpret_cast<__nv_bfloat16*>(r.tx.shadow_frontier().last_hidden),
+                1,nullptr,r.result.p,r.full_logits.p,compute));
         check(r.tx.abort_transaction()); r.reset_window();
         t.scratch_bytes=r.trunk.workspace_bytes()+r.vit.workspace_bytes()+r.merger.workspace_bytes()+r.head.gpu_scratch_bytes()+512*4;
+        t.scratch_bytes+=r.full_head.gpu_scratch_bytes()+r.full_logits.storage.size();
         t.scratch_bytes+=r.ids.storage.size()+r.mask.storage.size()+r.result.storage.size()+r.embedding.storage.size()+r.output.storage.size();
         for (auto& p:r.positions) t.scratch_bytes+=p.storage.size();
         if (config.enable_suffix_burst) {

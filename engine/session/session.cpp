@@ -1,5 +1,6 @@
 #include "engine/session/session.hpp"
 #include "engine/bootstrap/runtime_internal.hpp"
+#include "engine/session/utf8.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -8,6 +9,9 @@
 namespace tp::engine {
 using namespace detail;
 namespace {
+constexpr abi::TokenId action_start=248077, thought_start=248080, thought_end=248081, im_end=248046;
+constexpr abi::TokenId image_pad=248056, vision_start=248053, vision_end=248054;
+constexpr unsigned image_rows=880, image_width=40, hidden=4096;
 abi::MotorState predict(clock::IActuator& actuator,const abi::ActionPacket& packet) {
     auto state=actuator.query_observed_state();
     auto add=[](std::int32_t a,std::int32_t b) { return std::int32_t(std::clamp<std::int64_t>(std::int64_t(a)+b,
@@ -84,59 +88,181 @@ void Session::complete(StepTelemetry& out,clock::IActuator& actuator,const abi::
     out.epoch=r.tx.canonical_frontier().epoch; out.tape_pos=r.tx.canonical_frontier().tape_pos;
     out.exec_ms=elapsed(start);
 }
-host::Status Session::step_multimodal(std::span<const unsigned char> raw,std::span<const abi::TokenId> prompt,
+host::Status Session::reset() {
+    try {
+        auto& r=*runtime_.impl_;
+        r.reset_window();
+        check(cudaStreamSynchronize(r.pipeline.compute_stream()));
+        return {};
+    } catch (const std::exception& e) { recover(); return {host::StatusCode::kInvalidState,e.what()}; }
+}
+host::Status Session::step_multimodal(FrameBytes raw,std::span<const abi::TokenId> prompt,
     std::uint32_t begin,clock::IActuator& actuator,StepTelemetry& out) {
+    return step_inference(mode_,std::span(&raw,1),prompt,std::span(&begin,1),false,suffix_burst_,128,&actuator,out);
+}
+host::Status Session::step_serve(SessionMode mode,std::span<const FrameBytes> frames,
+    std::span<const abi::TokenId> prompt,std::span<const std::uint32_t> begins,
+    bool allow_thought,bool burst,std::uint32_t max_tokens,StepTelemetry& out) {
+    return step_inference(mode,frames,prompt,begins,allow_thought,burst,max_tokens,nullptr,out);
+}
+host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes> frames,
+    std::span<const abi::TokenId> prompt,std::span<const std::uint32_t> begins,
+    bool allow_thought,bool burst,std::uint32_t max_tokens,clock::IActuator* actuator,StepTelemetry& out) {
+    std::array<std::vector<std::int32_t>,3> coordinates;
     try {
         auto& r=*runtime_.impl_; const auto start=Time::now();
         const auto compute=r.pipeline.compute_stream();
-        require(!r.config.recorded_replay_only && r.config.enable_vision,"multimodal inference unavailable");
-        require(!prompt.empty() && prompt.size()<=r.config.max_prompt_tokens,"prompt capacity");
-        require(begin>0 && std::size_t(begin)+880<prompt.size(),"image span bounds");
-        require(prompt[begin-1]==248053 && prompt[begin+880]==248054,"image delimiters");
-        require(std::count(prompt.begin(),prompt.end(),248056u)==880 &&
-            std::all_of(prompt.begin()+begin,prompt.begin()+begin+880,[](auto id){return id==248056;}),"image span must contain exactly 880 placeholders");
+        require(!r.config.recorded_replay_only && (frames.empty() || r.config.enable_vision),"model inference unavailable");
+        require(!prompt.empty(),"prompt must not be empty");
+        require(frames.size()<=r.max_frames && begins.size()==frames.size(),"frame and image span count mismatch");
+        require(max_tokens>0,"max_tokens must be positive");
+        const auto base=mode==SessionMode::StatelessWindow?0u:r.tx.canonical_frontier().tape_pos;
+        const auto room=r.tape.capacity-base;
+        require(prompt.size()<=room && max_tokens<=room-prompt.size(),"tape capacity exhausted");
+        for (std::size_t i=0;i<frames.size();++i) {
+            const std::size_t begin=begins[i], end=begin+image_rows;
+            require(frames[i].size()==r.recorded_frame.size(),"expected 1280x720 BGRX frame");
+            require(end<=prompt.size() && (!i || begin>=std::size_t(begins[i-1])+image_rows),"image span bounds or ordering");
+            if (actuator) require(begin>0 && end<prompt.size() && prompt[begin-1]==vision_start &&
+                prompt[end]==vision_end,"image delimiters");
+            require(std::all_of(prompt.begin()+begin,prompt.begin()+end,[](auto id){return id==image_pad;}),
+                "image span must contain exactly 880 placeholders");
+        }
+        require(std::size_t(std::count(prompt.begin(),prompt.end(),image_pad))==frames.size()*image_rows,
+            "unmapped image placeholders");
         for (auto id:prompt) require(id<motor::MotorLexicon::vocab,"prompt token range");
-        require(raw.size()==r.recorded_frame.size(),"expected 1280x720 BGRX frame");
-        if (mode_==SessionMode::StatelessWindow) r.reset_window();
+        if (mode==SessionMode::StatelessWindow) r.reset_window();
         require(!r.recorded_state,"recorded replay state cannot feed model inference; reset the window");
-        require(prompt.size()+128<=r.tape.capacity-r.tx.canonical_frontier().tape_pos,"tape capacity exhausted");
-        out={}; out.step_id=++step_id_; out.action_tokens.reserve(128); out.action_wire.reserve(1024);
-        std::copy(raw.begin(),raw.end(),r.recorded_frame.begin());
+        allow_thought=allow_thought && r.config.enable_thought_escape;
+        out={}; out.step_id=++step_id_; out.token_ids.reserve(max_tokens);
+        out.action_tokens.reserve(std::min(max_tokens,128u));
+        if (actuator) std::copy(frames.front().begin(),frames.front().end(),r.recorded_frame.begin());
         r.staged=0;
         auto mark=[&](unsigned i) { check(cudaEventRecord(r.stages[i].get(),compute)); };
-        check(cudaEventRecord(r.stages[0].get(),r.pipeline.ingress_stream()));
-        out.frame_id=capture(raw,true);
-        mark(1);
-        const auto base=r.tx.canonical_frontier().tape_pos;
-        const auto origin=std::int32_t(base+r.tx.canonical_frontier().rope.position_delta);
-        abi::VisualTokenPlan visual{}; abi::PositionPlan vp{};
-        check(r.vit.forward(r.patches.p,r.visual_hidden.p,compute));
-        check(r.merger.forward(r.visual_hidden.p,r.visual_embedding.p,visual,vp,out.frame_id,origin+int(begin),compute));
-        mark(2);
-        check(cudaMemcpyAsync(r.ids.p,prompt.data(),prompt.size_bytes(),cudaMemcpyHostToDevice,compute));
-        check(cortex::trunk::embedding_lookup_bf16(r.checkpoint.weights().embedding,r.ids.p,r.embedding.p,int(prompt.size()),compute));
-        check(cudaMemcpyAsync(r.embedding.p+std::size_t(begin)*4096,r.visual_embedding.p,880ull*4096*2,cudaMemcpyDeviceToDevice,compute));
-        for (std::size_t i=0;i<prompt.size();++i) r.host_positions[i]=origin+int(i)-(i>=begin?840:0);
-        abi::DeviceAddr visual_positions[]={vp.positions_t,vp.positions_h,vp.positions_w};
-        for (unsigned axis=0;axis<3;++axis) {
-            check(cudaMemcpyAsync(r.positions[axis].p,r.host_positions.data(),prompt.size()*4,cudaMemcpyHostToDevice,compute));
-            check(cudaMemcpyAsync(r.positions[axis].p+begin,reinterpret_cast<void*>(visual_positions[axis]),880*4,cudaMemcpyDeviceToDevice,compute));
-        }
+        mark(0);
         check(r.tx.begin_transaction(compute));
-        check(r.trunk.forward(nullptr,r.embedding.p,int(prompt.size()),
-            {addr(r.positions[0].p),addr(r.positions[1].p),addr(r.positions[2].p),unsigned(prompt.size()),0},r.tape,r.tx.shadow_frontier(),r.output.p,compute));
-        r.tx.shadow_frontier().rope.position_delta-=840;
-        mark(3);
+        auto& frontier=r.tx.shadow_frontier();
+        auto logical=frontier.tape_pos+frontier.rope.position_delta;
+        auto image_base=logical;
+        for (auto& axis:coordinates) axis.resize(prompt.size());
+        std::size_t frame=0;
+        for (std::size_t offset=0;offset<prompt.size();) {
+            const auto count=std::min<std::size_t>(r.config.max_prompt_tokens,prompt.size()-offset);
+            const auto end=offset+count;
+            const auto slice=prompt.subspan(offset,count);
+            bool embedded=false;
+            auto embed=[&] {
+                check(cudaMemcpyAsync(r.ids.p,slice.data(),slice.size_bytes(),cudaMemcpyHostToDevice,compute));
+                check(cortex::trunk::embedding_lookup_bf16(r.checkpoint.weights().embedding,r.ids.p,r.embedding.p,int(count),compute));
+                embedded=true;
+            };
+            for (std::size_t i=offset;i<end;) {
+                const auto next=frame<begins.size()?std::size_t(begins[frame]):prompt.size();
+                if (i<next) {
+                    for (;i<std::min(next,end);++i,++logical)
+                        coordinates[0][i]=coordinates[1][i]=coordinates[2][i]=int(logical);
+                    continue;
+                }
+                const auto stop=std::min(end,next+image_rows);
+                if (i==next) {
+                    image_base=logical;
+                    // Finish prior compute before ingress reuses the pixel and patch
+                    // buffers. The visual embedding survives until the next frame.
+                    if (r.pipeline_pending) r.finish_pipeline();
+                    else if (offset || embedded) check(cudaStreamSynchronize(compute));
+                    auto& events=r.frame_stages[frame];
+                    check(cudaEventRecord(events[0].get(),r.pipeline.ingress_stream()));
+                    out.frame_id=capture(frames[frame],true);
+                    check(cudaEventRecord(events[1].get(),compute));
+                    abi::VisualTokenPlan visual{}; abi::PositionPlan positions{};
+                    check(r.vit.forward(r.patches.p,r.visual_hidden.p,compute));
+                    check(r.merger.forward(r.visual_hidden.p,r.visual_embedding.p,visual,positions,
+                        out.frame_id,int(image_base),compute));
+                    check(cudaEventRecord(events[2].get(),compute));
+                }
+                if (!embedded) embed();
+                check(cudaMemcpyAsync(r.embedding.p+(i-offset)*hidden,r.visual_embedding.p+(i-next)*hidden,
+                    (stop-i)*hidden*sizeof(__nv_bfloat16),cudaMemcpyDeviceToDevice,compute));
+                for (;i<stop;++i) {
+                    coordinates[0][i]=int(image_base);
+                    coordinates[1][i]=int(image_base+(i-next)/image_width);
+                    coordinates[2][i]=int(image_base+(i-next)%image_width);
+                }
+                // The largest position reached in a partial visual span
+                // comes from width, up to base+39. Keep the base across chunks.
+                logical=image_base+int(std::min<std::size_t>(i-next,image_width));
+                if (i==next+image_rows) ++frame;
+            }
+            if (!embedded) embed();
+            for (unsigned axis=0;axis<3;++axis)
+                check(cudaMemcpyAsync(r.positions[axis].p,coordinates[axis].data()+offset,
+                    count*sizeof(std::int32_t),cudaMemcpyHostToDevice,compute));
+            check(r.trunk.forward(nullptr,r.embedding.p,int(count),
+                {addr(r.positions[0].p),addr(r.positions[1].p),addr(r.positions[2].p),unsigned(count),0},r.tape,frontier,r.output.p,compute));
+            frontier.rope.position_delta=logical-frontier.tape_pos;
+            offset=end;
+        }
+        mark(1);
         motor::MotorGrammar grammar(r.lexicon);
         auto append=[&](abi::TokenId token) {
             require(grammar.is_legal(token),"invalid model readout");
             check(grammar.advance(token)); out.action_tokens.push_back(token); out.action_wire+=r.lexicon.text(token);
+            out.token_ids.push_back(token);
         };
-        for (unsigned iteration=0;iteration<128 && !grammar.is_complete();++iteration) {
-            require(out.action_tokens.size()<128,"action token capacity exhausted");
+        auto readout=[&](motor::IReadoutHead& head,const std::uint32_t* legal=nullptr,float* logits=nullptr) {
+            if (legal) check(cudaMemcpyAsync(r.mask.p,legal,16*sizeof(*legal),cudaMemcpyHostToDevice,compute));
+            check(head.execute(reinterpret_cast<const __nv_bfloat16*>(frontier.last_hidden),1,
+                legal?r.mask.p:nullptr,r.result.p,logits,compute));
+            motor::HeadResult result{};
+            check(cudaMemcpyAsync(&result,r.result.p,sizeof(result),cudaMemcpyDeviceToHost,compute));
+            check(cudaStreamSynchronize(compute)); r.staged=0;
+            require(std::isfinite(result.best_logit) && result.token_id<motor::MotorLexicon::vocab,"invalid model readout");
+            return result.token_id;
+        };
+        auto forward=[&](abi::TokenId token) { r.forward_token(token); ++out.decode_weight_sweeps; };
+        auto set_mask=[&](std::uint32_t* legal,abi::TokenId token) {
+            const auto id=r.lexicon.local_id(token);
+            require(id>=0,"missing arbitration token");
+            legal[id/32]|=1u<<(id%32);
+        };
+        std::uint32_t first_mask[16]{};
+        set_mask(first_mask,action_start);
+        if (allow_thought) set_mask(first_mask,thought_start);
+        auto first=readout(r.head,first_mask);
+        if (first==thought_start) {
+            out.thought_escape=true;
+            r.full_head.set_compact_restricted(false);
+            auto token=first;
+            do {
+                out.token_ids.push_back(token); forward(token);
+                if (token==thought_end || token==im_end || out.token_ids.size()==max_tokens) break;
+                token=readout(r.full_head);
+            } while (true);
+            first=im_end;
+            if (token==thought_end && out.token_ids.size()<max_tokens) {
+                if (r.full_logits.p) {
+                    // The compact lexicon may omit im_end. Compare the two
+                    // actual full-head logits from the same hidden state.
+                    (void)readout(r.full_head,nullptr,r.full_logits.p);
+                    float action_score{}, end_score{};
+                    check(cudaMemcpyAsync(&action_score,r.full_logits.p+action_start,sizeof(float),cudaMemcpyDeviceToHost,compute));
+                    check(cudaMemcpyAsync(&end_score,r.full_logits.p+im_end,sizeof(float),cudaMemcpyDeviceToHost,compute));
+                    check(cudaStreamSynchronize(compute));
+                    require(std::isfinite(action_score) && std::isfinite(end_score),"invalid arbitration logits");
+                    if (action_score>end_score) first=action_start;
+                } else {
+                    std::uint32_t legal[16]{};
+                    set_mask(legal,action_start); set_mask(legal,im_end);
+                    first=readout(r.head,legal);
+                }
+                if (first==im_end) { out.token_ids.push_back(first); forward(first); }
+            }
+        }
+        if (first==action_start) { append(first); forward(first); }
+        while (!out.action_tokens.empty() && out.token_ids.size()<max_tokens && !grammar.is_complete()) {
             abi::TokenId candidates[8]{}; std::uint32_t masks[8*16]{};
-            const auto length=(suffix_burst_ && r.proposal)?r.proposal->propose(out.action_tokens,grammar,
-                std::min<unsigned>(8,128-unsigned(out.action_tokens.size())),candidates):0;
+            const auto length=(burst && r.proposal)?r.proposal->propose(out.action_tokens,grammar,
+                std::min<unsigned>(8,max_tokens-unsigned(out.token_ids.size())),candidates):0;
             if (length>=2) {
                 auto draft_grammar=grammar;
                 for (unsigned i=0;i<length;++i) { draft_grammar.legal_mask(masks+i*16); check(draft_grammar.advance(candidates[i])); }
@@ -153,6 +279,7 @@ host::Status Session::step_multimodal(std::span<const unsigned char> raw,std::sp
                 motor::BurstVerifyResult verified{};
                 check(r.verifier.verify(r.head,reinterpret_cast<const __nv_bfloat16*>(committed.last_hidden),
                     r.output.p,candidates,masks,length,length<=2?2:length<=4?4:8,verified,compute));
+                r.staged=0;
                 require(verified.accepted_len<=length,"invalid accepted prefix");
                 if (verified.accepted_len==length) {
                     check(cudaMemcpyAsync(reinterpret_cast<void*>(committed.recurrent),r.burst_bank.p,
@@ -172,34 +299,64 @@ host::Status Session::step_multimodal(std::span<const unsigned char> raw,std::sp
                 continue;
             }
             std::uint32_t legal[16]; grammar.legal_mask(legal);
-            if (out.action_tokens.empty()) { const int thought=r.lexicon.local_id(248080); require(thought>=0,"missing thought token"); legal[thought/32]&=~(1u<<(thought%32)); }
-            check(cudaMemcpyAsync(r.mask.p,legal,sizeof(legal),cudaMemcpyHostToDevice,compute));
-            check(r.head.execute(reinterpret_cast<__nv_bfloat16*>(r.tx.shadow_frontier().last_hidden),1,r.mask.p,r.result.p,nullptr,compute));
-            motor::HeadResult result{}; check(cudaMemcpyAsync(&result,r.result.p,sizeof(result),cudaMemcpyDeviceToHost,compute));
-            check(cudaStreamSynchronize(compute)); require(std::isfinite(result.best_logit),"invalid model readout");
-            append(result.token_id); r.forward_token(result.token_id); ++out.decode_weight_sweeps;
+            const auto token=readout(r.head,legal);
+            append(token); forward(token);
         }
-        mark(4); require(grammar.is_complete(),"incomplete action");
-        out.committed_tokens_per_weight_sweep=double(out.action_tokens.size())/double(out.decode_weight_sweeps);
-        motor::DecodedAction decoded;
-        check(motor::decode(out.action_tokens,r.lexicon,decoded,r.tx.current_transaction().transaction_id,0,base+unsigned(prompt.size())));
-        out.action=decoded.packet; const auto expected=predict(actuator,out.action); r.tx.shadow_frontier().predicted_motor=expected;
-        const auto length=unsigned(prompt.size()+out.action_tokens.size());
-        auto& f=r.tx.shadow_frontier(); f.rope.temporal=f.rope.height=f.rope.width=f.tape_pos+f.rope.position_delta;
-        check(r.tx.propose(length)); check(r.tx.verify(length)); check(r.tx.commit_transaction(length,{},compute));
-        complete(out,actuator,expected,false);
-        out.total_step_ms=elapsed(start);
-        // Egress already waited for compute, including the final token.
-        auto ms=[&](int a,int b) {
+        mark(2);
+        if (actuator) require(grammar.is_complete(),"incomplete action");
+        out.committed_tokens_per_weight_sweep=double(out.token_ids.size())/double(out.decode_weight_sweeps);
+        if (grammar.is_complete()) {
+            motor::DecodedAction decoded;
+            const auto action_begin=base+unsigned(prompt.size()+out.token_ids.size()-out.action_tokens.size());
+            check(motor::decode(out.action_tokens,r.lexicon,decoded,r.tx.current_transaction().transaction_id,0,action_begin));
+            out.action=decoded.packet;
+        }
+        abi::MotorState expected{};
+        if (actuator) {
+            expected=predict(*actuator,out.action);
+            frontier.predicted_motor=expected;
+        }
+        if (out.thought_escape) {
+            std::string bytes;
+            for (auto token:out.token_ids) {
+                const auto& piece=r.token_bytes[token];
+                bytes+=piece.empty()?"\xef\xbf\xbd":piece;
+            }
+            out.raw_text=clean_utf8(bytes);
+        } else {
+            out.raw_text=clean_utf8(out.action_wire);
+        }
+        const auto length=unsigned(prompt.size()+out.token_ids.size());
+        require(frontier.tape_pos==base+length,"frontier length mismatch");
+        frontier.rope.temporal=frontier.rope.height=frontier.rope.width=frontier.tape_pos+frontier.rope.position_delta;
+        auto ms=[](const host::CudaEvent& a,const host::CudaEvent& b) {
             float value{};
-            check(cudaEventElapsedTime(&value,r.stages[a].get(),r.stages[b].get()));
+            check(cudaEventElapsedTime(&value,a.get(),b.get()));
             return double(value);
         };
-        out.capture_preprocess_ms=ms(0,1);
-        out.vision_ms=ms(1,2);
-        out.prefill_ms=ms(2,3);
-        out.decode_ms=ms(3,4);
-        out.gpu_step_ms=ms(0,4);
+        if (actuator) {
+            check(r.tx.propose(length)); check(r.tx.verify(length)); check(r.tx.commit_transaction(length,{},compute));
+            complete(out,*actuator,expected,false);
+        } else {
+            // Wait for the final token and frame egress before publishing the
+            // shadow bank. No actuator receipt or additional frame is needed.
+            if (r.pipeline_pending) r.finish_pipeline();
+            else check(cudaStreamSynchronize(compute));
+            check(r.tx.propose(length)); check(r.tx.verify(length)); check(r.tx.commit_transaction(length,{},compute));
+            out.transaction=r.tx.current_transaction();
+            out.transaction_phase=out.transaction.phase;
+            out.epoch=r.tx.canonical_frontier().epoch;
+            out.tape_pos=r.tx.canonical_frontier().tape_pos;
+        }
+        for (std::size_t i=0;i<frames.size();++i) {
+            const auto& events=r.frame_stages[i];
+            out.capture_preprocess_ms+=ms(events[0],events[1]);
+            out.vision_ms+=ms(events[1],events[2]);
+        }
+        out.prefill_ms=std::max(0.0,ms(r.stages[0],r.stages[1])-out.capture_preprocess_ms-out.vision_ms);
+        out.decode_ms=ms(r.stages[1],r.stages[2]);
+        out.gpu_step_ms=ms(r.stages[0],r.stages[2]);
+        out.total_step_ms=elapsed(start);
         return {};
     } catch (const std::exception& e) { recover(); return {host::StatusCode::kInvalidState,e.what()}; }
 }

@@ -8,13 +8,16 @@
 
 namespace tp::engine {
 enum class SessionMode { StatelessWindow, PersistentTape };
+using FrameBytes = std::span<const unsigned char>;
 struct StepTelemetry {
     std::uint64_t step_id{}, epoch{}, frame_id{};
     std::uint32_t tape_pos{};
     std::uint64_t decode_weight_sweeps{}, burst_proposals{}, burst_accepted_tokens{};
     double committed_tokens_per_weight_sweep{};
     double capture_preprocess_ms{}, vision_ms{}, prefill_ms{}, decode_ms{}, exec_ms{}, gpu_step_ms{}, total_step_ms{};
-    std::vector<abi::TokenId> action_tokens;
+    std::vector<abi::TokenId> action_tokens, token_ids;
+    std::string raw_text;
+    bool thought_escape=false;
     std::string action_wire;
     abi::ActionPacket action{};
     abi::ReceiptPhase receipt_phase{};
@@ -32,6 +35,10 @@ public:
     host::Status step_multimodal(std::span<const unsigned char> raw_bgrx_1280x720,
         std::span<const abi::TokenId> prompt_tokens,std::uint32_t image_pad_begin,
         clock::IActuator&,StepTelemetry&);
+    host::Status reset();
+    host::Status step_serve(SessionMode, std::span<const FrameBytes> frames,
+        std::span<const abi::TokenId> prompt_tokens, std::span<const std::uint32_t> image_pad_begins,
+        bool allow_thought_escape, bool enable_burst, std::uint32_t max_tokens, StepTelemetry&);
     host::Status step_recorded_replay(std::span<const abi::TokenId>,clock::IActuator&,StepTelemetry&);
     std::size_t receipt_count() const;
     abi::Epoch epoch() const;
@@ -43,5 +50,8 @@ private:
     std::uint64_t capture(std::span<const unsigned char>,bool preprocess,bool await_commit = false);
     void complete(StepTelemetry&,clock::IActuator&,const abi::MotorState&,bool aborted);
     void recover() noexcept;
+    host::Status step_inference(SessionMode, std::span<const FrameBytes>, std::span<const abi::TokenId>,
+        std::span<const std::uint32_t>, bool allow_thought_escape, bool enable_burst, std::uint32_t max_tokens,
+        clock::IActuator*, StepTelemetry&);
 };
 }

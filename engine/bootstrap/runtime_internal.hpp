@@ -44,9 +44,11 @@ struct EngineRuntime::Impl {
     detail::Buffer<__half> key_scales,value_scales;
     detail::Buffer<unsigned char> bank_memory[2], burst_bank;
     clock::PipelineScheduler pipeline;
-    host::CudaEvent stages[5];
-    // Each iteration can enqueue eight draft rows and one correction.
-    static constexpr std::size_t staging_rows=128*(8+1);
+    host::CudaEvent stages[3];
+    static constexpr std::size_t max_frames=5;
+    host::CudaEvent frame_stages[max_frames][3];
+    // Boot warmup queues 1+...+8 rows. Decode recycles staging after each readout.
+    static constexpr std::size_t staging_rows=36;
     host::PinnedHostBuffer staging;
     std::size_t staged{};
     std::size_t pipeline_slot{};
@@ -64,6 +66,10 @@ struct EngineRuntime::Impl {
     retina::VitEncoder vit;
     retina::SpatialMerger merger;
     motor::CompactLexiconReadout head;
+    host::PinnedHostBuffer full_head_weights;
+    motor::FullVocabularyReadout full_head;
+    detail::Buffer<float> full_logits;
+    std::vector<std::string> token_bytes;
     clock::ShadowTransactionManager tx;
     clock::ReceiptManager receipts{64,1};
     abi::TapeView tape{};
