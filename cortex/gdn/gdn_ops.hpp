@@ -19,7 +19,14 @@ struct Sequence {
 struct Diagnostics { float *log_decay{}, *alpha{}, *beta{}; };
 std::size_t workspace_bytes(Shape shape);
 bool valid_shape(Shape shape);
+// Causal depthwise convolution with four taps. Input/output and initial/final
+// tail may each alias. The three tail rows are ordered oldest to newest.
 tp::host::Status causal_conv1d(const float* input, Weight weight, const float* initial_tail,
+    float* output, float* final_tail, int tokens, int channels, bool activation = true,
+    cudaStream_t stream = nullptr);
+// Same convolution with FP32 buffers, rounding the activated output and raw
+// history to the BF16 boundary used between trunk operations.
+tp::host::Status causal_conv1d_bf16_boundary(const float* input, Weight weight, const float* initial_tail,
     float* output, float* final_tail, int tokens, int channels, bool activation = true,
     cudaStream_t stream = nullptr);
 tp::host::Status gates(const float* a, const float* b, const float* A_log,
