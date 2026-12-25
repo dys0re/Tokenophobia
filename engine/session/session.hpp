@@ -2,6 +2,7 @@
 #include "engine/bootstrap/bootstrap.hpp"
 #include "clock/actuator/actuator.hpp"
 #include "core/host/status.hpp"
+#include <exception>
 #include <span>
 #include <string>
 #include <vector>
@@ -29,8 +30,9 @@ struct StepTelemetry {
     bool reconciled_match=false, frame_evidence_fresh=false;
     double gdn_state_l2{0.0}, gdn_state_rms{0.0}, gdn_delta_l2{0.0}, gdn_rel_delta{0.0}, gdn_cosine{0.0}, gdn_max_abs{0.0};
     bool pending_commit = false;
+    bool async_tail = false;
 };
-// One live Session per runtime; synchronous steps, no concurrent callers.
+// One live Session per runtime, no concurrent callers.
 class Session {
 public:
     explicit Session(EngineRuntime&,SessionMode = SessionMode::PersistentTape, bool suffix_burst = true);
@@ -41,6 +43,10 @@ public:
         std::span<const abi::TokenId> prompt_tokens,std::uint32_t image_pad_begin,
         clock::IActuator&,StepTelemetry&);
     host::Status reset();
+    // Launch after publishing the response. Draining also launches an armed tail.
+    host::Status launch_async_tail();
+    host::Status drain_async_tail();
+    bool has_pending_async_tail() const { return pending_async_tail_; }
     host::Status step_serve(SessionMode, std::span<const FrameBytes> frames,
         std::span<const abi::TokenId> prompt_tokens, std::span<const std::uint32_t> image_pad_begins,
         bool allow_thought_escape, bool enable_burst, std::uint32_t max_tokens, StepTelemetry&);
@@ -63,6 +69,13 @@ private:
     std::uint64_t step_id_=0;
     bool pending_shadow_commit_=false;
     std::uint32_t pending_shadow_len_=0;
+    bool pending_async_tail_=false;
+    abi::TokenId pending_tail_token_=0;
+    std::uint32_t pending_tail_len_=0;
+    bool pending_tail_launched_=false;
+    host::Status check_tail_health() const;
+    host::Status fail_async_tail(const std::exception&);
+    void clear_async_tail();
     host::Status finish_shadow(bool commit, abi::Transaction&, abi::Epoch&, std::uint32_t&);
     void canonical_position(abi::Epoch&, std::uint32_t&) const;
     std::uint64_t capture(std::span<const unsigned char>,bool preprocess,bool await_commit = false);

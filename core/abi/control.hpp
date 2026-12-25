@@ -17,8 +17,7 @@ struct alignas(16) DeviceBindings {
     DeviceAddr model, tape, frontiers, journal, readouts, frames, workspace, control;
 };
 // Host input is [0,68), [72,104), [112,176); output is accepted_len,
-// status/error_code and reserved results by default. Decode1 also stages
-// reserved[0] and reserved[1] as input.
+// status/error_code and reserved results. Staging copies only host input ranges.
 static_assert(sizeof(DeviceStepControlBlock) == 256 && alignof(DeviceStepControlBlock) == 256 && std::is_trivially_copyable_v<DeviceStepControlBlock>);
 static_assert(sizeof(DeviceBindings) == 64 && std::is_trivially_copyable_v<DeviceBindings>);
 }

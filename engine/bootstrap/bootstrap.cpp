@@ -77,20 +77,7 @@ void EngineRuntime::Impl::forward_tokens(std::span<const abi::TokenId> tokens,ab
         {addr(positions[0].p),addr(positions[0].p),addr(positions[0].p),unsigned(tokens.size()),0},tape,f,output.p,stream));
 }
 void EngineRuntime::Impl::forward_token(abi::TokenId token) {
-    auto& f=tx.shadow_frontier();
-    if (graphs.sealed() && f.recurrent_bank<2) {
-        require(f.tape_pos<tape.capacity,"decode tape capacity");
-        abi::DeviceStepControlBlock control{};
-        control.tape_pos=f.tape_pos;
-        control.reserved[0]=token;
-        control.reserved[1]=static_cast<std::uint64_t>(f.rope.position_delta);
-        using Bucket=clock::GraphBucket;
-        check(graphs.launch(f.recurrent_bank==0 ? Bucket::Decode1 : Bucket::Decode1Bank1,
-                            control,pipeline.compute_stream()));
-        ++f.tape_pos;
-    } else {
-        forward_tokens(std::span(&token,1),f);
-    }
+    forward_tokens(std::span(&token,1),tx.shadow_frontier());
 }
 void EngineRuntime::Impl::finish_pipeline() {
     if (!pipeline_pending) return;
@@ -204,30 +191,6 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
             check(r.verifier.verify(r.head,reinterpret_cast<const __nv_bfloat16*>(r.tx.shadow_frontier().last_hidden),
                 r.output.p,candidates.data(),masks.data(),8,8,verified,r.pipeline.compute_stream()));
         }
-        // Upload executable graphs before the live memory measurement for the head.
-        using Bucket=clock::GraphBucket;
-        check(cudaStreamSynchronize(compute));
-        check(r.graphs.initialize());
-        check(cudaStreamSynchronize(nullptr));
-        check(r.trunk.prepare_forward_stream(compute));
-        for (const auto bucket : {Bucket::Decode1,Bucket::Decode1Bank1}) {
-            const auto& f=bucket==Bucket::Decode1 ? r.tx.canonical_frontier() : r.tx.shadow_frontier();
-            check(r.graphs.capture_bucket(bucket,compute,[&](auto stream,auto* control) {
-                return r.trunk.forward_decode1_indirect(control,r.tape,f,r.output.p,stream);
-            },clock::GraphPool::ControlInputs::Decode1));
-        }
-        if (config.enable_vision) {
-            check(r.graphs.capture_bucket(Bucket::Vision880,compute,[&](auto stream,auto*) {
-                auto status=r.vit.forward(r.patches.p,r.visual_hidden.p,stream);
-                if (!status) return status;
-                // The session builds per-frame coordinates separately.
-                abi::VisualTokenPlan visual{};
-                abi::PositionPlan positions{};
-                return r.merger.forward(r.visual_hidden.p,r.visual_embedding.p,visual,positions,0,0,stream);
-            }));
-        }
-        check(r.graphs.seal());
-        t.scratch_bytes+=r.graphs.device_bytes();
         if (config.enable_thought_escape) {
             if (r.lexicon.local_id(248046)<0) r.full_logits.allocate(motor::MotorLexicon::vocab);
             // Finish the other warmups before measuring the live device budget.
@@ -297,8 +260,4 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
 }
 EngineRuntime::~EngineRuntime() = default;
 const RuntimeTelemetry& EngineRuntime::telemetry() const { return impl_->telemetry; }
-std::uint64_t EngineRuntime::decode_graph_launch_count() const {
-    using Bucket=clock::GraphBucket;
-    return impl_->graphs.launch_count(Bucket::Decode1)+impl_->graphs.launch_count(Bucket::Decode1Bank1);
-}
 }

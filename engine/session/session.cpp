@@ -44,16 +44,76 @@ abi::MotorState predict(clock::IActuator& actuator,const abi::ActionPacket& pack
 Session::Session(EngineRuntime& runtime,SessionMode mode,bool suffix_burst):runtime_(runtime),mode_(mode),suffix_burst_(suffix_burst) {
     auto& r=*runtime_.impl_; require(r.telemetry.sealed && !r.session_active,"runtime requires one exclusive Session"); r.session_active=true;
 }
-Session::~Session() { recover(); runtime_.impl_->session_active=false; }
-abi::Epoch Session::epoch() const { return runtime_.impl_->tx.canonical_frontier().epoch; }
+Session::~Session() {
+    auto& r=*runtime_.impl_;
+    try {
+        if (pending_async_tail_) (void)drain_async_tail();
+        const auto phase=r.tx.current_transaction().phase;
+        if (phase!=abi::TransactionPhase::Empty && phase!=abi::TransactionPhase::Committed &&
+            phase!=abi::TransactionPhase::Aborted) recover();
+    } catch (...) { recover(); }
+    r.session_active=false;
+}
+abi::Epoch Session::epoch() const { return runtime_.impl_->tx.canonical_frontier().epoch+pending_async_tail_; }
 std::size_t Session::receipt_count() const { return runtime_.impl_->receipts.retained_count(); }
+void Session::clear_async_tail() {
+    pending_async_tail_=false;
+    pending_tail_launched_=false;
+    pending_tail_len_=0;
+    pending_tail_token_=0;
+}
+host::Status Session::check_tail_health() const {
+    if (runtime_.impl_->tail_poisoned)
+        return {host::StatusCode::kInvalidState,"session invalidated by failed async tail; reset required"};
+    return {};
+}
+host::Status Session::fail_async_tail(const std::exception& e) {
+    runtime_.impl_->tail_poisoned=true;
+    recover();
+    return {host::StatusCode::kInvalidState,e.what()};
+}
+host::Status Session::launch_async_tail() {
+    if (auto status=check_tail_health(); !status) return status;
+    if (!pending_async_tail_ || pending_tail_launched_) return {};
+    try {
+        auto& r=*runtime_.impl_;
+        r.forward_token(pending_tail_token_);
+        auto& frontier=r.tx.shadow_frontier();
+        check(r.measure_gdn(frontier,&r.tx.canonical_frontier()));
+        frontier.rope.temporal=frontier.rope.height=frontier.rope.width=frontier.tape_pos+frontier.rope.position_delta;
+        pending_tail_launched_=true;
+        return {};
+    } catch (const std::exception& e) { return fail_async_tail(e); }
+}
+host::Status Session::drain_async_tail() {
+    if (!pending_async_tail_) return check_tail_health();
+    auto status=launch_async_tail();
+    if (!status) return status;
+    try {
+        auto& r=*runtime_.impl_;
+        const auto compute=r.pipeline.compute_stream();
+        if (r.pipeline_pending) r.finish_pipeline();
+        else check(cudaStreamSynchronize(compute));
+        r.staged=0;
+        check(validate_gdn(r.gdn_metrics(true)));
+        require(r.tx.shadow_frontier().tape_pos==r.tx.current_transaction().base_tape_pos+pending_tail_len_,
+            "async tail frontier length mismatch");
+        check(r.tx.propose(pending_tail_len_));
+        check(r.tx.verify(pending_tail_len_));
+        check(r.tx.commit_transaction(pending_tail_len_,{},compute));
+        clear_async_tail();
+        return {};
+    } catch (const std::exception& e) { return fail_async_tail(e); }
+}
 void Session::recover() noexcept {
+    clear_async_tail();
     auto& tx=runtime_.impl_->tx; auto p=tx.current_transaction().phase;
     if (p==abi::TransactionPhase::Open || p==abi::TransactionPhase::Proposed || p==abi::TransactionPhase::Verified || p==abi::TransactionPhase::Committing)
         (void)tx.abort_transaction();
     pending_shadow_commit_=false;
     pending_shadow_len_=0;
     (void)cudaDeviceSynchronize();
+    runtime_.impl_->staged=0;
     try { runtime_.impl_->finish_pipeline(); } catch (...) {}
 }
 std::uint64_t Session::capture(std::span<const unsigned char> raw,bool preprocess,bool await_commit) {
@@ -113,6 +173,7 @@ void Session::complete(StepTelemetry& out,clock::IActuator& actuator,const abi::
 }
 host::Status Session::reset() {
     try {
+        if (pending_async_tail_) recover();
         auto& r=*runtime_.impl_;
         if (has_pending_shadow()) check(r.tx.abort_transaction());
         pending_shadow_commit_=false;
@@ -120,6 +181,7 @@ host::Status Session::reset() {
         r.reset_window();
         r.vision_cache={};
         check(cudaStreamSynchronize(r.pipeline.compute_stream()));
+        r.tail_poisoned=false;
         return {};
     } catch (const std::exception& e) { recover(); return {host::StatusCode::kInvalidState,e.what()}; }
 }
@@ -135,6 +197,7 @@ host::Status Session::step_serve(SessionMode mode,std::span<const FrameBytes> fr
 host::Status Session::step_serve_shadow(SessionMode mode,std::span<const FrameBytes> frames,
     std::span<const abi::TokenId> prompt,std::span<const std::uint32_t> begins,
     bool allow_thought,bool burst,std::uint32_t max_tokens,StepTelemetry& out) {
+    if (auto status=check_tail_health(); !status) return status;
     if (has_pending_shadow()) return shadow_pending();
     if (mode!=SessionMode::PersistentTape)
         return {host::StatusCode::kInvalidArgument,"step_shadow requires persistent mode"};
@@ -146,6 +209,7 @@ void Session::canonical_position(abi::Epoch& epoch,std::uint32_t& tape_pos) cons
     tape_pos=frontier.tape_pos;
 }
 host::Status Session::finish_shadow(bool commit,abi::Transaction& tx,abi::Epoch& epoch,std::uint32_t& tape_pos) {
+    if (auto status=check_tail_health(); !status) return status;
     if (!has_pending_shadow()) return {host::StatusCode::kInvalidState,"no pending shadow transaction"};
     auto& r=*runtime_.impl_;
     auto status=commit?r.tx.commit_transaction(pending_shadow_len_,{},r.pipeline.compute_stream()):
@@ -164,6 +228,7 @@ host::Status Session::abort_shadow(abi::Transaction& tx,abi::Epoch& epoch,std::u
     return finish_shadow(false,tx,epoch,tape_pos);
 }
 host::Status Session::checkpoint_anchor(abi::Epoch& epoch,std::uint32_t& tape_pos) {
+    if (auto status=drain_async_tail(); !status) return status;
     auto& r=*runtime_.impl_;
     const auto stream=r.pipeline.compute_stream();
     auto status=r.tx.checkpoint_anchor(stream);
@@ -178,6 +243,7 @@ host::Status Session::checkpoint_anchor(abi::Epoch& epoch,std::uint32_t& tape_po
     return {};
 }
 host::Status Session::rollback_anchor(abi::Epoch& epoch,std::uint32_t& tape_pos) {
+    if (auto status=drain_async_tail(); !status) return status;
     auto& r=*runtime_.impl_;
     const auto status=r.tx.rollback_anchor(r.pipeline.compute_stream());
     if (!status) return status;
@@ -186,6 +252,7 @@ host::Status Session::rollback_anchor(abi::Epoch& epoch,std::uint32_t& tape_pos)
     return {};
 }
 host::Status Session::attenuate_gdn(float rho,double& state_l2) {
+    if (auto status=drain_async_tail(); !status) return status;
     auto& r=*runtime_.impl_;
     const auto stream=r.pipeline.compute_stream();
     auto status=r.tx.apply_canonical_recurrent([rho](float* state,std::size_t count,cudaStream_t compute) {
@@ -206,6 +273,7 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
     std::span<const abi::TokenId> prompt,std::span<const std::uint32_t> begins,
     bool allow_thought,bool burst,std::uint32_t max_tokens,clock::IActuator* actuator,StepTelemetry& out,
     bool commit_on_finish) {
+    if (auto status=drain_async_tail(); !status) return status;
     if (has_pending_shadow()) return shadow_pending();
     std::array<std::vector<std::int32_t>,3> coordinates;
     try {
@@ -301,15 +369,10 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
                         check(cudaMemcpyAsync(r.visual_embedding.p,cache_embedding(slot),
                             r.visual_embedding.storage.size(),cudaMemcpyDeviceToDevice,compute));
                     } else {
-                        constexpr auto bucket=clock::GraphBucket::Vision880;
-                        if (r.graphs.is_captured(bucket)) {
-                            check(r.graphs.launch(bucket,{},compute));
-                        } else {
-                            abi::VisualTokenPlan visual{}; abi::PositionPlan positions{};
-                            check(r.vit.forward(r.patches.p,r.visual_hidden.p,compute));
-                            check(r.merger.forward(r.visual_hidden.p,r.visual_embedding.p,visual,positions,
-                                out.frame_id,int(image_base),compute));
-                        }
+                        abi::VisualTokenPlan visual{}; abi::PositionPlan positions{};
+                        check(r.vit.forward(r.patches.p,r.visual_hidden.p,compute));
+                        check(r.merger.forward(r.visual_hidden.p,r.visual_embedding.p,visual,positions,
+                            out.frame_id,int(image_base),compute));
                         ++out.vision_cache_misses;
                         slot=std::min_element(cache.begin(),cache.end(),
                             [](const auto& a,const auto& b) { return a.last_used<b.last_used; });
@@ -410,6 +473,14 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
             }
         }
         if (first==action_start) { append(first); forward(first); }
+        bool defer_tail=false;
+        auto append_readout=[&](abi::TokenId token) {
+            append(token);
+            defer_tail=commit_on_finish && !actuator && mode==SessionMode::PersistentTape &&
+                !out.thought_escape && grammar.is_complete() && out.token_ids.size()>=2;
+            if (defer_tail) ++out.decode_weight_sweeps; // Include the scheduled final sweep.
+            else forward(token);
+        };
         while (!out.action_tokens.empty() && out.token_ids.size()<max_tokens && !grammar.is_complete()) {
             abi::TokenId candidates[8]{}; std::uint32_t masks[8*16]{};
             const auto length=(burst && r.proposal)?r.proposal->propose(out.action_tokens,grammar,
@@ -452,17 +523,17 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
                     } else {
                         require(std::isfinite(verified.next_logit),"invalid burst correction");
                     }
-                    append(correction);
-                    forward(correction);
+                    append_readout(correction);
                 }
                 out.burst_accepted_tokens+=verified.accepted_len;
                 continue;
             }
             std::uint32_t legal[16]; grammar.legal_mask(legal);
             const auto token=readout(r.head,legal);
-            append(token); forward(token);
+            append_readout(token);
         }
         mark(2);
+        // Deferred responses report the shadow state immediately before the final token.
         check(r.measure_gdn(frontier,&r.tx.canonical_frontier()));
         if (actuator) require(grammar.is_complete(),"incomplete action");
         out.committed_tokens_per_weight_sweep=double(out.token_ids.size())/double(out.decode_weight_sweeps);
@@ -488,20 +559,33 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
             out.raw_text=clean_utf8(out.action_wire);
         }
         const auto length=unsigned(prompt.size()+out.token_ids.size());
-        require(frontier.tape_pos==base+length,"frontier length mismatch");
-        frontier.rope.temporal=frontier.rope.height=frontier.rope.width=frontier.tape_pos+frontier.rope.position_delta;
+        require(frontier.tape_pos==base+length-unsigned(defer_tail),"frontier length mismatch");
+        if (!defer_tail)
+            frontier.rope.temporal=frontier.rope.height=frontier.rope.width=frontier.tape_pos+frontier.rope.position_delta;
         auto ms=[](const host::CudaEvent& a,const host::CudaEvent& b) {
             float value{};
             check(cudaEventElapsedTime(&value,a.get(),b.get()));
             return double(value);
         };
-        check(r.tx.propose(length));
-        check(r.tx.verify(length));
-        if (!actuator && r.pipeline_pending) r.finish_pipeline();
+        if (!defer_tail) {
+            check(r.tx.propose(length));
+            check(r.tx.verify(length));
+        }
+        if (!defer_tail && !actuator && r.pipeline_pending) r.finish_pipeline();
         else check(cudaStreamSynchronize(compute));
         const auto gdn=r.gdn_metrics(true);
         check(validate_gdn(gdn));
-        if (actuator) {
+        if (defer_tail) {
+            out.async_tail=true;
+            pending_async_tail_=true;
+            pending_tail_token_=out.token_ids.back();
+            pending_tail_len_=length;
+            pending_tail_launched_=false;
+            out.epoch=epoch();
+            out.tape_pos=base+length;
+            out.transaction=r.tx.current_transaction();
+            out.transaction_phase=out.transaction.phase;
+        } else if (actuator) {
             check(r.tx.commit_transaction(length,{},compute));
             complete(out,*actuator,expected,false);
         } else {
@@ -534,6 +618,7 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
     } catch (const std::exception& e) { recover(); return {host::StatusCode::kInvalidState,e.what()}; }
 }
 host::Status Session::step_recorded_replay(std::span<const abi::TokenId> tokens,clock::IActuator& actuator,StepTelemetry& out) {
+    if (auto status=drain_async_tail(); !status) return status;
     if (has_pending_shadow()) return shadow_pending();
     try {
         auto& r=*runtime_.impl_; const auto start=Time::now();

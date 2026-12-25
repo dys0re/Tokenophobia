@@ -330,41 +330,6 @@ void attention_test(const tp::abi::TapeView& t,const tp::abi::DeviceSpec& dev,
     auto insufficient=w; insufficient.bytes=0;
     require(!tape::tape_gqa_attention_bf16(t,dev,insufficient,layer,k.ptr<__nv_bfloat16>(),v.ptr<__nv_bfloat16>(),qlen,start,ctx,nullptr).ok(),"undersized workspace accepted");
 }
-void indirect_attention_test(const tp::abi::TapeView& t,const tp::abi::DeviceSpec& device,
-    Buffer& k,Buffer& v) {
-    // Restrict parallelism to exercise compensated accumulation independently
-    // of the physical GPU's SM count without making each split too long.
-    auto dev=device;
-    dev.sm_count=16;
-    constexpr U split_bytes=16*258*sizeof(float);
-    Buffer scratch(8*split_bytes),control_buffer(sizeof(tp::abi::DeviceStepControlBlock));
-    const tape::TapeAttentionWorkspace w{scratch.data,scratch.bytes};
-    const auto q=k.ptr<__nv_bfloat16>();
-    const auto kv=k.ptr<__nv_bfloat16>(4096*sizeof(__nv_bfloat16));
-    const auto out=v.ptr<__nv_bfloat16>();
-    const auto input=signal(7,5);
-    std::vector<__nv_bfloat16> query(4096);
-    for (U i=0;i<query.size();++i) query[i]=__float2bfloat16_rn(float(int(i%17)-8)*0.125f);
-    upload(q,query);
-    upload(kv,input);
-    for (const unsigned cursor:{0u,27999u,262143u}) {
-        tp::abi::DeviceStepControlBlock control{};
-        control.tape_pos=cursor;
-        auto* device_control=control_buffer.ptr<tp::abi::DeviceStepControlBlock>();
-        check(cudaMemcpy(device_control,&control,sizeof(control),cudaMemcpyHostToDevice));
-        check(tape::tape_gqa_decode1_indirect_bf16(t,dev,w,7,q,kv,kv,out,device_control,nullptr));
-        const auto actual=download(out,query.size());
-        check_rows(t,7,cursor,1,quantize(floats(input)),k,v);
-        upload(q,query);
-        upload(kv,input);
-        check(tape::tape_append_kv_bf16(t,7,cursor,1,kv,kv,nullptr));
-        check(tape::tape_gqa_attention_bf16(t,dev,w,7,q,out,1,cursor,cursor+1,nullptr));
-        const auto expected=download(out,query.size());
-        exact(actual,expected.data(),query.size()*sizeof(__nv_bfloat16),"indirect tape attention");
-    }
-    std::cout<<"Indirect tape attention: bit-exact at context lengths 1, 28000 and 262144\n";
-}
-
 }
 int main(int argc,char** argv) {
     try {
@@ -401,7 +366,6 @@ int main(int argc,char** argv) {
         attention_test(t,dev,k,v,68,64,2,false);
         initialize(t,dev); write_signals(t,k,false,v);
         for (unsigned ctx:{131080u,262144u}) for (unsigned qlen:{1u,4u}) attention_test(t,dev,k,v,ctx,qlen,7,true);
-        indirect_attention_test(t,dev,k,v);
         guards(payload,scales);
         std::cout<<"PASS: exact_bits_compared="<<bit_checks<<" allocation_checks="<<allocation_checks
             <<" (all 0 B delta), 9 attention cases, 256K tape and all canaries intact\n";

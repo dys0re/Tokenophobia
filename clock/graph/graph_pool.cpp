@@ -9,9 +9,9 @@ bool valid(GraphBucket b) { return static_cast<std::size_t>(b) < kGraphBucketCou
 constexpr std::array<const char*, kGraphBucketCount> names{
     "Decode1", "Burst2", "Burst4", "Burst8", "Vision880", "Prefill64", "Prefill256",
     "Prefill1024", "CommitPrefix", "DeltaVerify16", "DeltaVerify64", "DeltaCommit",
-    "Vision200", "Vision64", "DecisionProbe", "Decode1Bank1"};
+    "Vision200", "Vision64", "DecisionProbe"};
 constexpr std::array<std::uint32_t, kGraphBucketCount> capacities{
-    1, 2, 4, 8, 880, 64, 256, 1024, 8, 16, 64, 8, 200, 64, 1, 1};
+    1, 2, 4, 8, 880, 64, 256, 1024, 8, 16, 64, 8, 200, 64, 1};
 }
 const char* bucket_name(GraphBucket b) noexcept { return valid(b) ? names[static_cast<std::size_t>(b)] : "Invalid"; }
 std::uint32_t bucket_capacity(GraphBucket b) noexcept { return valid(b) ? capacities[static_cast<std::size_t>(b)] : 0; }
@@ -57,26 +57,14 @@ Status GraphPool::validate_capture(GraphBucket b, cudaStream_t stream) const {
     if (!valid(b) || !stream) return {StatusCode::kInvalidArgument, "bucket or stream"};
     return {};
 }
-Status GraphPool::install_graph(GraphBucket b, cudaGraph_t graph, cudaStream_t stream, ControlInputs inputs) {
+Status GraphPool::install_graph(GraphBucket b, cudaGraph_t graph) {
     cudaGraphExec_t exec = nullptr;
     auto error = cudaGraphInstantiate(&exec, graph, 0);
     cudaGraphDestroy(graph);
     if (error != cudaSuccess) return Status::cuda(error, "instantiate graph");
-    error = cudaGraphUpload(exec, stream);
-    if (error != cudaSuccess) {
-        cudaGraphExecDestroy(exec);
-        return Status::cuda(error, "upload graph");
-    }
-    error = cudaStreamSynchronize(stream);
-    if (error != cudaSuccess) {
-        cudaGraphExecDestroy(exec);
-        return Status::cuda(error, "wait for graph upload");
-    }
-    const auto index = static_cast<std::size_t>(b);
-    auto& previous = graphs_[index];
+    auto& previous = graphs_[static_cast<std::size_t>(b)];
     if (previous) cudaGraphExecDestroy(previous);
     previous = exec;
-    inputs_[index] = inputs;
     ++capture_count_;
     return {};
 }
@@ -101,7 +89,6 @@ Status GraphPool::launch(GraphBucket b, const tp::abi::DeviceStepControlBlock& h
     if (!sealed_) return {StatusCode::kInvalidState, "pool unsealed"};
     if (!valid(b) || !stream) return {StatusCode::kInvalidArgument, "bucket or stream"};
     if (!is_captured(b)) return {StatusCode::kInvalidState, "bucket uncaptured"};
-    const auto index = static_cast<std::size_t>(b);
     const auto slot = next_slot_;
     Status status;
     if (staging_pending_[slot] &&
@@ -110,9 +97,7 @@ Status GraphPool::launch(GraphBucket b, const tp::abi::DeviceStepControlBlock& h
     auto* source = static_cast<unsigned char*>(staging_.data()) + slot * 256;
     auto* destination = reinterpret_cast<unsigned char*>(control_);
     std::memcpy(source, &host, 256);
-    constexpr int reserved = offsetof(tp::abi::DeviceStepControlBlock, reserved);
-    const int end = inputs_[index] == ControlInputs::Decode1 ? reserved + 2 * sizeof(std::uint64_t) : reserved;
-    for (const auto range : {std::pair{0, 68}, std::pair{72, 32}, std::pair{112, end - 112}}) {
+    for (const auto range : {std::pair{0, 68}, std::pair{72, 32}, std::pair{112, 64}}) {
         auto error = cudaMemcpyAsync(destination + range.first, source + range.first,
                                      range.second, cudaMemcpyHostToDevice, stream);
         if (error != cudaSuccess) {
@@ -125,11 +110,11 @@ Status GraphPool::launch(GraphBucket b, const tp::abi::DeviceStepControlBlock& h
     if (!status.ok()) { cudaStreamSynchronize(stream); return status; }
     staging_pending_[slot] = true;
     next_slot_ = (slot + 1) % 2;
-    auto error = cudaGraphLaunch(graphs_[index], stream);
+    auto error = cudaGraphLaunch(graphs_[static_cast<std::size_t>(b)], stream);
     if (error != cudaSuccess) { cudaStreamSynchronize(stream); return Status::cuda(error, "launch graph"); }
     if (!(status = finish_control(stream)).ok()) { cudaStreamSynchronize(stream); return status; }
     ++launch_count_;
-    ++launches_[index];
+    ++launches_[static_cast<std::size_t>(b)];
     return {};
 }
 Status GraphPool::reset_control_block(cudaStream_t stream) {

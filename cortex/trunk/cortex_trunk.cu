@@ -13,12 +13,7 @@ namespace {
 using B=__nv_bfloat16;
 using host::Status;
 constexpr std::size_t tile_bytes=(12288u*4096*2)+(8u<<20);
-struct DecodeInput {
-    std::uint32_t token;
-    std::int32_t position;
-};
 struct Workspace {
-    DecodeInput* decode;
     B *hidden, *next, *nx, *projection, *qkv, *z, *a, *b, *gate, *up;
     B *q, *k, *v, *context, *gated;
     float *fqkv, *conv, *fz, *fa, *fb, *core, *fgated, *tail, *gate_weights;
@@ -39,7 +34,7 @@ struct Workspace {
         tail=static_cast<float*>(take(3*8192*4)); gate_weights=static_cast<float*>(take(24*64*4));
         scan_bytes=scan::workspace_bytes({t,16,32,128,128,8192,8192,8192});
         scan=take(scan_bytes); blas=take(4<<20); tile=take(t>8 ? tile_bytes : 0);
-        decode=static_cast<DecodeInput*>(take(sizeof(DecodeInput))); bytes=offset;
+        bytes=offset;
     }
 };
 template<class To,class From> __global__ void convert(const From* x,To* y,std::size_t n) {
@@ -96,11 +91,7 @@ __global__ void convert_gdn_outputs(const float* history,B* tail,const float* ac
         }
     }
 }
-__global__ void prepare_decode(const abi::DeviceStepControlBlock* control,DecodeInput* input) {
-    input->token=static_cast<std::uint32_t>(control->reserved[0]);
-    const auto delta=static_cast<std::int32_t>(control->reserved[1]);
-    input->position=static_cast<std::int32_t>(std::int64_t(control->tape_pos)+delta);
-}
+
 Status invalid(const char* s) { return {host::StatusCode::kInvalidArgument,s}; }
 void check(cudaError_t e) { if (e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
 Status dense(cublasHandle_t handle,const B* x,const B* w,B* y,int t,int in,int width) {
@@ -214,35 +205,10 @@ Status CortexTrunk::forward(const std::uint32_t* ids,const B* embedding,int t,
         !f.recurrent || !f.convolution || !f.last_hidden || pos.count<unsigned(t) ||
         !pos.positions_t || !pos.positions_h || !pos.positions_w || f.tape_pos>tape.capacity ||
         unsigned(t)>tape.capacity-f.tape_pos) return invalid("invalid trunk forward inputs/state");
-    TP_TRY(prepare_forward_stream(s));
-    TP_TRY(forward_impl(ids,embedding,t,pos,tape,f,output,nullptr,s));
-    f.tape_pos+=unsigned(t);
-    return {};
-}
-Status CortexTrunk::prepare_forward_stream(cudaStream_t s) {
-    if (!workspace_) return invalid("trunk not initialized");
     Workspace ws(workspace_,max_seq_len_);
     // cublasSetStream resets its user workspace; install it after stream selection.
     if (cublasSetStream(blas_,s)!=CUBLAS_STATUS_SUCCESS ||
         cublasSetWorkspace(blas_,ws.blas,4<<20)!=CUBLAS_STATUS_SUCCESS) return invalid("cuBLAS stream/workspace");
-    return {};
-}
-Status CortexTrunk::forward_decode1_indirect(const abi::DeviceStepControlBlock* control,
-    const abi::TapeView& tape,const abi::FrontierView& f,B* output,cudaStream_t s) {
-    if (!workspace_ || attention_!=fp8_tape_attention || !control || !output ||
-        !f.recurrent || !f.convolution || !f.last_hidden)
-        return invalid("invalid indirect trunk inputs/state");
-    Workspace ws(workspace_,max_seq_len_);
-    prepare_decode<<<1,1,0,s>>>(control,ws.decode);
-    TP_TRY(Status::cuda(cudaGetLastError(),"prepare indirect decode"));
-    const auto position=reinterpret_cast<abi::DeviceAddr>(&ws.decode->position);
-    return forward_impl(&ws.decode->token,nullptr,1,{position,position,position,1,0},
-                        tape,f,output,control,s);
-}
-Status CortexTrunk::forward_impl(const std::uint32_t* ids,const B* embedding,int t,
-    const abi::PositionPlan& pos,const abi::TapeView& tape,const abi::FrontierView& f,
-    B* output,const abi::DeviceStepControlBlock* control,cudaStream_t s) {
-    Workspace ws(workspace_,max_seq_len_);
     auto hidden=ws.hidden,next=ws.next;
     if (ids) TP_TRY(embedding_lookup_bf16(weights_.embedding,ids,hidden,t,s));
     else TP_TRY(Status::cuda(cudaMemcpyAsync(hidden,embedding,std::size_t(t)*4096*2,cudaMemcpyDeviceToDevice,s),"input embeddings"));
@@ -276,11 +242,7 @@ Status CortexTrunk::forward_impl(const std::uint32_t* ids,const B* embedding,int
             TP_TRY(attention::split_q_gate_bf16(ws.qkv,ws.q,ws.z,t,16,256,s));
             TP_TRY(norm(ws.q,w.q_norm,ws.q,t*16,256)); TP_TRY(norm(ws.k,w.k_norm,ws.k,t*4,256));
             TP_TRY(rope::mrope_bf16(ws.q,ws.q,t,16,pos,s)); TP_TRY(rope::mrope_bf16(ws.k,ws.k,t,4,pos,s));
-            if (control)
-                TP_TRY(tape::tape_gqa_decode1_indirect_bf16(tape,attention_context_.device,
-                    attention_context_.workspace,unsigned(l/4),ws.q,ws.k,ws.v,ws.context,control,s));
-            else
-                TP_TRY(attention_(tape,unsigned(l/4),ws.q,ws.k,ws.v,ws.context,t,int(f.tape_pos),attention_context_,s));
+            TP_TRY(attention_(tape,unsigned(l/4),ws.q,ws.k,ws.v,ws.context,t,int(f.tape_pos),attention_context_,s));
             TP_TRY(attention::apply_output_gate_bf16(ws.context,ws.z,ws.gated,n,s));
             TP_TRY(linear(ws.gated,w.o_proj,ws.projection,4096,4096));
         } else {
@@ -317,6 +279,7 @@ Status CortexTrunk::forward_impl(const std::uint32_t* ids,const B* embedding,int
         TP_TRY(norm::residual_add_rmsnorm_bf16(next,ws.projection,weight,hidden,last ? output : ws.nx,t,s));
     }
     TP_TRY(Status::cuda(cudaMemcpyAsync(reinterpret_cast<void*>(f.last_hidden),output+std::size_t(t-1)*4096,8192,cudaMemcpyDeviceToDevice,s),"last hidden"));
+    f.tape_pos+=unsigned(t);
     return {};
 }
 #undef TP_TRY

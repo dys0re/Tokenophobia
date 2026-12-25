@@ -50,7 +50,7 @@ inline const auto& array(const Json& value) {
     return value.array;
 }
 
-inline void step(Session& session,const Json& request,bool shadow=false) {
+inline void step(Session& session,const Json& request,bool shadow,bool& flushed) {
     require(!session.has_pending_shadow(),"shadow transaction is pending");
     const Json default_mode{Json::String,{},{},"persistent"};
     const Json default_max{Json::Number,{},{},"128"};
@@ -111,7 +111,10 @@ inline void step(Session& session,const Json& request,bool shadow=false) {
         <<",\"gdn_delta_l2\":"<<out.gdn_delta_l2<<",\"gdn_rel_delta\":"<<out.gdn_rel_delta
         <<",\"gdn_cosine\":"<<out.gdn_cosine<<",\"gdn_max_abs\":"<<out.gdn_max_abs
         <<",\"pending_commit\":"<<(out.pending_commit?"true":"false")
+        <<",\"async_tail\":"<<(out.async_tail?"true":"false")
         <<",\"transaction_id\":"<<out.transaction.transaction_id<<"}\n"<<std::flush;
+    flushed=true;
+    check(session.launch_async_tail());
 }
 
 inline void attenuate(Session& session,const Json& request) {
@@ -144,6 +147,7 @@ inline void serve(Session& session,const RuntimeTelemetry& telemetry) {
         <<",\"free_bytes_at_seal\":"<<telemetry.free_bytes_at_seal<<"}\n"<<std::flush;
     bool quit=false;
     for (std::string line;std::getline(std::cin,line);) {
+        bool flushed=false;
         try {
             const auto request=JsonParser(line).parse();
             const auto& command=request.at("cmd").string();
@@ -151,7 +155,7 @@ inline void serve(Session& session,const RuntimeTelemetry& telemetry) {
             if (command=="reset") {
                 check(session.reset());
                 std::cout<<"{\"ok\":true}\n"<<std::flush;
-            } else if (command=="step" || command=="step_shadow") step(session,request,command=="step_shadow");
+            } else if (command=="step" || command=="step_shadow") step(session,request,command=="step_shadow",flushed);
             else if (command=="commit" || command=="abort") {
                 abi::Transaction tx{};
                 abi::Epoch epoch{};
@@ -167,10 +171,12 @@ inline void serve(Session& session,const RuntimeTelemetry& telemetry) {
             } else if (command=="attenuate_gdn") attenuate(session,request);
             else throw std::runtime_error("unknown IPC command");
         } catch (const std::exception& e) {
+            if (flushed) throw;
             std::cerr<<"IPC command failed: "<<e.what()<<'\n';
             std::cout<<"{\"ok\":false,\"error\":"<<quote(e.what())<<"}\n"<<std::flush;
         }
     }
+    check(session.drain_async_tail());
     if (audited) {
         const auto calls=tp_m1_audit_end();
         std::size_t free_after{};

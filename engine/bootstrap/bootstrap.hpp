@@ -34,11 +34,11 @@ public:
     EngineRuntime(const EngineRuntime&) = delete;
     EngineRuntime& operator=(const EngineRuntime&) = delete;
     const RuntimeTelemetry& telemetry() const;
-    std::uint64_t decode_graph_launch_count() const;
     static RuntimeTelemetry inspect(const EngineConfig& = {});
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     friend class Session;
+    friend struct AsyncTailTestAccess;
 };
 }
