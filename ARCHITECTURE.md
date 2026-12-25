@@ -480,6 +480,7 @@ struct alignas(16) PositionPlan {
 
 #### C. `Transaction` 与 `ActionPacket`（模型状态的原子推进单位）
 - **P0 实现（双 Frontier Bank）**：Canonical Bank A + Shadow Bank B（共 `104 MiB` 含 Conv 与对齐）。全接受直接发布 B；全拒绝丢弃 B；**部分接受必须从 A 重放已接受前缀到 B 再发布**，严禁直接沿用超前推进的 B 造成 GDN 静默污染。
+- **M10 锚点**：推理引擎使用第三个 Frontier Bank 保存锚点。回滚先将锚点复制到非活动 Bank，等待复制所在的 CUDA stream 成功完成后再发布该 Bank。Clock 负责编排事务与复制，GDN 遥测归约和衰减 CUDA 内核属于 Cortex 的 `tp_gdn`。延迟提交仅用于持久会话。
 
 ```cpp
 enum class TransactionPhase : std::uint32_t {
@@ -629,7 +630,7 @@ $$B_{\text{arena}} \ge B_{\text{weights}}(\text{residency}) + B_{\text{frontier}
   - `FullLmHeadResident`：`9,120 MiB`（含完整 `lm_head`，支持 0-copy 极速 `THOUGHT_ESCAPE`）
   - `HotEmbedTiered`：`~5,244 MiB`（仅热词表 `embed_tokens` + Compact Head 常驻 GPU）
 - **KV Tape 单 Token 成本**：精确 `16,512 B/token`（`16 KiB` FP8 Payload + `128 B` FP16 Scale）
-- **GDN 双 Bank Frontier**：固定 `104 MiB`（`2 × 48 MiB` + Conv + `last_hidden` + 对齐）
+- **GDN Frontier Banks**：传统双 Bank 布局预留 `104 MiB`，M10 引擎通过 `kAnchorBankProfile` 为三 Bank 预留 `156 MiB`（含 Conv、`last_hidden` 与对齐）。
 - **Delta Journal (P1)**：$N_{\text{nodes}} \times 0.7529\text{ MiB} + B_{\text{aux}}$（例如 64 节点约 `80 MiB`）
 
 ### 5.2 多档显存自动弹性策略表（16GB → 80GB+）

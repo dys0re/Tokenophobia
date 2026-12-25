@@ -10,6 +10,7 @@ struct SolverOptions {
     std::uint64_t headroom_bytes = 0;
     std::uint64_t scale_budget_bytes = 0;
     bool allow_scaled_smoke_plan = false;
+    bool reserve_anchor_bank = false;
 };
 host::Status solve_target_profile(const abi::DeviceSpec&, const SolverOptions&, abi::TargetProfile&);
 }

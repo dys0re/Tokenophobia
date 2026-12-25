@@ -2,6 +2,8 @@
 #include "engine/session/report.hpp"
 #include "engine/session/utf8.hpp"
 #include "cortex/trunk/json.hpp"
+#include <charconv>
+#include <cmath>
 #include <limits>
 
 namespace tp::engine::ipc {
@@ -48,12 +50,14 @@ inline const auto& array(const Json& value) {
     return value.array;
 }
 
-inline void step(Session& session,const Json& request) {
+inline void step(Session& session,const Json& request,bool shadow=false) {
+    require(!session.has_pending_shadow(),"shadow transaction is pending");
     const Json default_mode{Json::String,{},{},"persistent"};
     const Json default_max{Json::Number,{},{},"128"};
     const Json empty{Json::Array,{},{},{}};
     const auto& mode=field(request,"mode",default_mode).string();
     require(mode=="persistent" || mode=="stateless","unknown session mode");
+    require(!shadow || mode=="persistent","step_shadow requires persistent mode");
     const auto thought=flag(request,"allow_thought_escape",false), burst=flag(request,"enable_burst",true);
     const auto max_tokens=u32(field(request,"max_tokens",default_max));
     const auto& paths=array(field(request,"frames",empty));
@@ -75,8 +79,15 @@ inline void step(Session& session,const Json& request) {
         frames.emplace_back(frame);
     }
     StepTelemetry out;
-    check(session.step_serve(mode=="persistent"?SessionMode::PersistentTape:SessionMode::StatelessWindow,
-        frames,prompt,begins,thought,burst,max_tokens,out));
+    const auto session_mode=mode=="persistent"?SessionMode::PersistentTape:SessionMode::StatelessWindow;
+    if (shadow) check(session.step_serve_shadow(session_mode,frames,prompt,begins,thought,burst,max_tokens,out));
+    else check(session.step_serve(session_mode,frames,prompt,begins,thought,burst,max_tokens,out));
+    const auto infer_ms=out.vision_ms+out.prefill_ms+out.decode_ms;
+    for (const auto value:{out.gdn_state_l2,out.gdn_state_rms,out.gdn_delta_l2,out.gdn_rel_delta,
+            out.gdn_cosine,out.gdn_max_abs,out.action_start_logit,out.thought_start_logit,
+            out.margin_action_minus_thought,out.capture_preprocess_ms,out.vision_ms,out.prefill_ms,
+            out.decode_ms,infer_ms,out.gpu_step_ms,out.total_step_ms})
+        require(std::isfinite(value),"nonfinite step telemetry");
     std::cout<<"{\"ok\":true,\"raw_text\":"<<quote(out.raw_text)<<",\"token_ids\":[";
     for (std::size_t i=0;i<out.token_ids.size();++i) {
         if (i) std::cout<<',';
@@ -85,7 +96,7 @@ inline void step(Session& session,const Json& request) {
     std::cout<<std::fixed<<std::setprecision(3)
         <<"],\"capture_ms\":"<<out.capture_preprocess_ms<<",\"vision_ms\":"<<out.vision_ms
         <<",\"prefill_ms\":"<<out.prefill_ms<<",\"decode_ms\":"<<out.decode_ms
-        <<",\"infer_ms\":"<<out.vision_ms+out.prefill_ms+out.decode_ms
+        <<",\"infer_ms\":"<<infer_ms
         <<",\"gpu_step_ms\":"<<out.gpu_step_ms<<",\"total_step_ms\":"<<out.total_step_ms
         <<",\"sweeps\":"<<out.decode_weight_sweeps<<",\"prompt_tokens\":"<<prompt.size()
         <<",\"completion_tokens\":"<<out.token_ids.size()<<",\"tape_pos\":"<<out.tape_pos
@@ -95,7 +106,27 @@ inline void step(Session& session,const Json& request) {
         <<",\"vision_cache_hits\":"<<out.vision_cache_hits<<",\"vision_cache_misses\":"<<out.vision_cache_misses
         <<std::defaultfloat<<std::setprecision(std::numeric_limits<double>::max_digits10)
         <<",\"action_start_logit\":"<<out.action_start_logit<<",\"thought_start_logit\":"<<out.thought_start_logit
-        <<",\"margin_action_minus_thought\":"<<out.margin_action_minus_thought<<"}\n"<<std::flush;
+        <<",\"margin_action_minus_thought\":"<<out.margin_action_minus_thought
+        <<",\"gdn_state_l2\":"<<out.gdn_state_l2<<",\"gdn_state_rms\":"<<out.gdn_state_rms
+        <<",\"gdn_delta_l2\":"<<out.gdn_delta_l2<<",\"gdn_rel_delta\":"<<out.gdn_rel_delta
+        <<",\"gdn_cosine\":"<<out.gdn_cosine<<",\"gdn_max_abs\":"<<out.gdn_max_abs
+        <<",\"pending_commit\":"<<(out.pending_commit?"true":"false")
+        <<",\"transaction_id\":"<<out.transaction.transaction_id<<"}\n"<<std::flush;
+}
+
+inline void attenuate(Session& session,const Json& request) {
+    const auto& value=request.at("rho");
+    require(value.kind==Json::Number,"rho must be a JSON number");
+    double rho{};
+    const auto end=value.text.data()+value.text.size();
+    const auto parsed=std::from_chars(value.text.data(),end,rho);
+    require(parsed.ec==std::errc{} && parsed.ptr==end && std::isfinite(rho) && rho>=0.0 && rho<=1.0,
+        "rho must be finite and in [0, 1]");
+    double state_l2{};
+    check(session.attenuate_gdn(static_cast<float>(rho),state_l2));
+    require(std::isfinite(state_l2),"nonfinite GDN telemetry");
+    std::cout<<std::defaultfloat<<std::setprecision(std::numeric_limits<double>::max_digits10)
+        <<"{\"ok\":true,\"rho\":"<<rho<<",\"gdn_state_l2\":"<<state_l2<<"}\n"<<std::flush;
 }
 
 inline void serve(Session& session,const RuntimeTelemetry& telemetry) {
@@ -120,7 +151,20 @@ inline void serve(Session& session,const RuntimeTelemetry& telemetry) {
             if (command=="reset") {
                 check(session.reset());
                 std::cout<<"{\"ok\":true}\n"<<std::flush;
-            } else if (command=="step") step(session,request);
+            } else if (command=="step" || command=="step_shadow") step(session,request,command=="step_shadow");
+            else if (command=="commit" || command=="abort") {
+                abi::Transaction tx{};
+                abi::Epoch epoch{};
+                std::uint32_t tape_pos{};
+                check(command=="commit"?session.commit_shadow(tx,epoch,tape_pos):session.abort_shadow(tx,epoch,tape_pos));
+                std::cout<<"{\"ok\":true,\"transaction_id\":"<<tx.transaction_id
+                    <<",\"epoch\":"<<epoch<<",\"tape_pos\":"<<tape_pos<<"}\n"<<std::flush;
+            } else if (command=="checkpoint_anchor" || command=="rollback_anchor") {
+                abi::Epoch epoch{};
+                std::uint32_t tape_pos{};
+                check(command=="checkpoint_anchor"?session.checkpoint_anchor(epoch,tape_pos):session.rollback_anchor(epoch,tape_pos));
+                std::cout<<"{\"ok\":true,\"epoch\":"<<epoch<<",\"tape_pos\":"<<tape_pos<<"}\n"<<std::flush;
+            } else if (command=="attenuate_gdn") attenuate(session,request);
             else throw std::runtime_error("unknown IPC command");
         } catch (const std::exception& e) {
             std::cerr<<"IPC command failed: "<<e.what()<<'\n';

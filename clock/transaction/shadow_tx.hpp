@@ -19,6 +19,7 @@ struct FrontierBankStorage {
 };
 struct ShadowTxStats {
     std::uint64_t begins{}, fast_publishes{}, partial_replays{}, aborts{}, d2d_bank_copies{};
+    std::uint64_t anchor_checkpoints{}, anchor_rollbacks{}, gdn_attenuations{};
 };
 using ReplayCallback = std::function<tp::host::Status(
     std::uint32_t, tp::abi::FrontierView&, cudaStream_t)>;
@@ -31,6 +32,14 @@ class ShadowTransactionManager {
 public:
     tp::host::Status initialize(const FrontierBankGeometry&, FrontierBankStorage bank0,
                                FrontierBankStorage bank1, const tp::abi::FrontierView&);
+    tp::host::Status initialize_anchor(FrontierBankStorage);
+    tp::host::Status checkpoint_anchor(cudaStream_t);
+    tp::host::Status rollback_anchor(cudaStream_t);
+    tp::host::Status apply_canonical_recurrent(
+        const std::function<tp::host::Status(float*, std::size_t, cudaStream_t)>&, cudaStream_t);
+    void clear_anchor() { anchor_valid_ = false; }
+    bool has_anchor() const { return anchor_valid_; }
+    const tp::abi::FrontierView& anchor_frontier() const { return anchor_; }
     tp::host::Status begin_transaction(cudaStream_t);
     tp::host::Status propose(std::uint32_t proposed_len);
     tp::host::Status verify(std::uint32_t accepted_len);
@@ -42,10 +51,11 @@ public:
     const tp::abi::Transaction& current_transaction() const { return tx_; }
     const ShadowTxStats& stats() const { return stats_; }
 private:
-    tp::host::Status copy_bank(cudaStream_t);
-    void restore_metadata();
+    tp::host::Status copy_bank(const tp::abi::FrontierView&, tp::abi::FrontierView&, cudaStream_t);
     FrontierBankGeometry geometry_{};
     tp::abi::FrontierView bank_[2]{};
+    tp::abi::FrontierView anchor_{};
+    bool has_anchor_storage_ = false, anchor_valid_ = false;
     tp::abi::Transaction tx_{};
     ShadowTxStats stats_{};
     std::uint64_t next_id_ = 1;

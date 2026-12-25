@@ -11,6 +11,7 @@
 #include "motor/burst/suffix_burst.hpp"
 #include "clock/schedule/pipeline_scheduler.hpp"
 #include "clock/transaction/shadow_tx.hpp"
+#include "cortex/gdn/gdn_telemetry.hpp"
 #include "clock/receipt/receipt_manager.hpp"
 #include <array>
 #include <chrono>
@@ -43,7 +44,7 @@ struct EngineRuntime::Impl {
     retina::VitGrid grid;
     detail::Buffer<unsigned char> keys, values, pixels;
     detail::Buffer<__half> key_scales,value_scales;
-    detail::Buffer<unsigned char> bank_memory[2], burst_bank;
+    detail::Buffer<unsigned char> bank_memory[2], anchor_bank, burst_bank;
     clock::PipelineScheduler pipeline;
     host::CudaEvent stages[3];
     static constexpr std::size_t max_frames=5;
@@ -68,7 +69,13 @@ struct EngineRuntime::Impl {
     std::unique_ptr<motor::IProposalSource> proposal;
     motor::BurstVerifier verifier;
     clock::FrontierBankGeometry geometry;
-    clock::FrontierBankStorage banks[2]{};
+    clock::FrontierBankStorage banks[2]{}, anchor_storage{};
+    bool anchor_recorded_state = false;
+    detail::Buffer<cortex::gdn::GdnTelemetryAccumulator> gdn_telemetry_dev;
+    host::PinnedHostBuffer gdn_telemetry_host;
+    std::size_t gdn_state_size() const { return geometry.recurrent_bytes / sizeof(float); }
+    host::Status measure_gdn(const abi::FrontierView& curr, const abi::FrontierView* prev);
+    cortex::gdn::GdnTelemetryMetrics gdn_metrics(bool has_prev) const;
     detail::Buffer<__nv_bfloat16> patches, visual_hidden, visual_embedding, embedding, output;
     detail::Buffer<std::uint32_t> ids,mask;
     detail::Buffer<std::int32_t> positions[3];

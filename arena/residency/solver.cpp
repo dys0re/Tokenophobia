@@ -9,6 +9,7 @@ host::Status solve_target_profile(const abi::DeviceSpec& spec, const SolverOptio
     abi::TargetProfile p{};
     p.vram_budget_bytes=spec.usable_vram_bytes;
     p.external_reserve=options.external_reserve;
+    if (options.reserve_anchor_bank) p.reserved|=abi::kAnchorBankProfile;
     p.delta_max_depth=8; p.frame_ring_slots=4;
     std::uint64_t headroom=options.headroom_bytes ? options.headroom_bytes : spec.usable_vram_bytes/100*9;
     if (options.scale_budget_bytes) {
@@ -18,7 +19,7 @@ host::Status solve_target_profile(const abi::DeviceSpec& spec, const SolverOptio
         p.vram_budget_bytes=options.scale_budget_bytes;
         p.external_reserve=p.vram_budget_bytes/32;
         headroom=p.vram_budget_bytes/16;
-        p.reserved=abi::kScaledSmokeProfile;
+        p.reserved|=abi::kScaledSmokeProfile;
         p.workspace_bytes=(p.vram_budget_bytes/8)&~std::uint64_t{255};
         p.delta_max_nodes=64; p.residency=abi::ResidencyPolicy::CompactOnly;
     } else {
@@ -45,7 +46,7 @@ host::Status solve_target_profile(const abi::DeviceSpec& spec, const SolverOptio
         for (std::size_t i=0;i<sizes.size();++i) if (i!=2 && i!=3) fixed+=sizes[i];
         if (available<=fixed) continue;
         const auto capacity=std::min<std::uint64_t>(p.max_tape_len,(available-fixed)/16512);
-        if (capacity<p.max_tape_len && attempt<3 && !p.reserved) continue;
+        if (capacity<p.max_tape_len && attempt<3 && !(p.reserved & abi::kScaledSmokeProfile)) continue;
         p.max_tape_len=static_cast<std::uint32_t>(capacity);
         if (!capacity) continue;
         MemoryPlan plan;

@@ -30,7 +30,7 @@ Status partition_sizes(const abi::TargetProfile& p, std::vector<std::uint64_t>& 
     if (p.max_tape_len == 0 || p.max_tape_len > abi::kOpenSkydive9B.max_supported_tape_len ||
         p.delta_max_nodes == 0 || p.delta_max_nodes > 65536 || p.delta_max_depth == 0 ||
         p.delta_max_depth > p.delta_max_nodes || p.frame_ring_slots != 4 ||
-        p.enable_p1_delta > 1 || p.enable_islands > 1 || p.reserved > abi::kScaledSmokeProfile ||
+        p.enable_p1_delta > 1 || p.enable_islands > 1 || (p.reserved & ~(abi::kScaledSmokeProfile | abi::kAnchorBankProfile)) ||
         p.workspace_bytes < 64*256 || (p.workspace_bytes & 255) ||
         p.external_reserve >= p.vram_budget_bytes)
         return invalid("invalid profile dimensions or budget");
@@ -41,8 +41,9 @@ Status partition_sizes(const abi::TargetProfile& p, std::vector<std::uint64_t>& 
         case abi::ResidencyPolicy::HotEmbedTiered: weights=5240*kMiB; break;
         default: return invalid("invalid residency policy");
     }
+    const auto frontier_bytes = (p.reserved & abi::kAnchorBankProfile ? 156 : 104)*kMiB;
     sizes={weights,4*kMiB,std::uint64_t{p.max_tape_len}*16384,
-        std::uint64_t{p.max_tape_len}*128,104*kMiB,
+        std::uint64_t{p.max_tape_len}*128,frontier_bytes,
         abi::align_up_u64(std::uint64_t{p.delta_max_nodes}*(789504+256),16*kMiB),
         abi::align_up_u64(std::uint64_t{p.delta_max_nodes}*256*1024,16*kMiB),
         128*kMiB,p.workspace_bytes,256*kMiB,256};

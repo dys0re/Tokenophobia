@@ -15,8 +15,9 @@ struct alignas(16) TargetProfile {
     ResidencyPolicy residency;
     std::uint32_t enable_p1_delta, enable_islands, reserved;
 };
-// reserved bit 0 explicitly identifies a non-model, scaled smoke profile.
+// TargetProfile flags retain the original two-bank layout when unset.
 inline constexpr std::uint32_t kScaledSmokeProfile = 1;
+inline constexpr std::uint32_t kAnchorBankProfile = 2;
 struct alignas(16) BackendCaps {
     std::uint32_t abi_version, arch_plugin_mask, bf16, fp8, fp4, tma, flags, reserved;
 };

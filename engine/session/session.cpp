@@ -12,6 +12,14 @@ namespace {
 constexpr abi::TokenId action_start=248077, thought_start=248080, thought_end=248081, im_end=248046;
 constexpr abi::TokenId image_pad=248056, vision_start=248053, vision_end=248054;
 constexpr unsigned image_rows=880, image_width=40, hidden=4096;
+host::Status validate_gdn(const cortex::gdn::GdnTelemetryMetrics& metrics) {
+    for (const auto value:{metrics.state_l2,metrics.state_rms,metrics.delta_l2,
+            metrics.rel_delta,metrics.cosine,metrics.max_abs}) {
+        if (!std::isfinite(value)) return {host::StatusCode::kInvalidState,"nonfinite GDN telemetry"};
+    }
+    return {};
+}
+host::Status shadow_pending() { return {host::StatusCode::kInvalidState,"shadow transaction is pending"}; }
 std::uint64_t hash_frame_bytes(FrameBytes frame) {
     constexpr std::uint64_t prime=1099511628211ull, basis=14695981039346656037ull;
     std::uint64_t hash[4]{basis,basis,basis,basis};
@@ -43,6 +51,8 @@ void Session::recover() noexcept {
     auto& tx=runtime_.impl_->tx; auto p=tx.current_transaction().phase;
     if (p==abi::TransactionPhase::Open || p==abi::TransactionPhase::Proposed || p==abi::TransactionPhase::Verified || p==abi::TransactionPhase::Committing)
         (void)tx.abort_transaction();
+    pending_shadow_commit_=false;
+    pending_shadow_len_=0;
     (void)cudaDeviceSynchronize();
     try { runtime_.impl_->finish_pipeline(); } catch (...) {}
 }
@@ -104,6 +114,9 @@ void Session::complete(StepTelemetry& out,clock::IActuator& actuator,const abi::
 host::Status Session::reset() {
     try {
         auto& r=*runtime_.impl_;
+        if (has_pending_shadow()) check(r.tx.abort_transaction());
+        pending_shadow_commit_=false;
+        pending_shadow_len_=0;
         r.reset_window();
         r.vision_cache={};
         check(cudaStreamSynchronize(r.pipeline.compute_stream()));
@@ -119,9 +132,81 @@ host::Status Session::step_serve(SessionMode mode,std::span<const FrameBytes> fr
     bool allow_thought,bool burst,std::uint32_t max_tokens,StepTelemetry& out) {
     return step_inference(mode,frames,prompt,begins,allow_thought,burst,max_tokens,nullptr,out);
 }
+host::Status Session::step_serve_shadow(SessionMode mode,std::span<const FrameBytes> frames,
+    std::span<const abi::TokenId> prompt,std::span<const std::uint32_t> begins,
+    bool allow_thought,bool burst,std::uint32_t max_tokens,StepTelemetry& out) {
+    if (has_pending_shadow()) return shadow_pending();
+    if (mode!=SessionMode::PersistentTape)
+        return {host::StatusCode::kInvalidArgument,"step_shadow requires persistent mode"};
+    return step_inference(mode,frames,prompt,begins,allow_thought,burst,max_tokens,nullptr,out,false);
+}
+void Session::canonical_position(abi::Epoch& epoch,std::uint32_t& tape_pos) const {
+    const auto& frontier=runtime_.impl_->tx.canonical_frontier();
+    epoch=frontier.epoch;
+    tape_pos=frontier.tape_pos;
+}
+host::Status Session::finish_shadow(bool commit,abi::Transaction& tx,abi::Epoch& epoch,std::uint32_t& tape_pos) {
+    if (!has_pending_shadow()) return {host::StatusCode::kInvalidState,"no pending shadow transaction"};
+    auto& r=*runtime_.impl_;
+    auto status=commit?r.tx.commit_transaction(pending_shadow_len_,{},r.pipeline.compute_stream()):
+        r.tx.abort_transaction();
+    if (!status) return status;
+    pending_shadow_commit_=false;
+    pending_shadow_len_=0;
+    tx=r.tx.current_transaction();
+    canonical_position(epoch,tape_pos);
+    return {};
+}
+host::Status Session::commit_shadow(abi::Transaction& tx,abi::Epoch& epoch,std::uint32_t& tape_pos) {
+    return finish_shadow(true,tx,epoch,tape_pos);
+}
+host::Status Session::abort_shadow(abi::Transaction& tx,abi::Epoch& epoch,std::uint32_t& tape_pos) {
+    return finish_shadow(false,tx,epoch,tape_pos);
+}
+host::Status Session::checkpoint_anchor(abi::Epoch& epoch,std::uint32_t& tape_pos) {
+    auto& r=*runtime_.impl_;
+    const auto stream=r.pipeline.compute_stream();
+    auto status=r.tx.checkpoint_anchor(stream);
+    if (!status) return status;
+    status=host::Status::cuda(cudaStreamSynchronize(stream),"synchronize anchor checkpoint");
+    if (!status) {
+        r.tx.clear_anchor();
+        return status;
+    }
+    r.anchor_recorded_state=r.recorded_state;
+    canonical_position(epoch,tape_pos);
+    return {};
+}
+host::Status Session::rollback_anchor(abi::Epoch& epoch,std::uint32_t& tape_pos) {
+    auto& r=*runtime_.impl_;
+    const auto status=r.tx.rollback_anchor(r.pipeline.compute_stream());
+    if (!status) return status;
+    r.recorded_state=r.anchor_recorded_state;
+    canonical_position(epoch,tape_pos);
+    return {};
+}
+host::Status Session::attenuate_gdn(float rho,double& state_l2) {
+    auto& r=*runtime_.impl_;
+    const auto stream=r.pipeline.compute_stream();
+    auto status=r.tx.apply_canonical_recurrent([rho](float* state,std::size_t count,cudaStream_t compute) {
+        return cortex::gdn::scale_gdn_state_async(state,count,rho,compute);
+    },stream);
+    if (!status) return status;
+    status=r.measure_gdn(r.tx.canonical_frontier(),nullptr);
+    if (!status) return status;
+    status=host::Status::cuda(cudaStreamSynchronize(stream),"synchronize GDN attenuation");
+    if (!status) return status;
+    const auto gdn=r.gdn_metrics(false);
+    status=validate_gdn(gdn);
+    if (!status) return status;
+    state_l2=gdn.state_l2;
+    return {};
+}
 host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes> frames,
     std::span<const abi::TokenId> prompt,std::span<const std::uint32_t> begins,
-    bool allow_thought,bool burst,std::uint32_t max_tokens,clock::IActuator* actuator,StepTelemetry& out) {
+    bool allow_thought,bool burst,std::uint32_t max_tokens,clock::IActuator* actuator,StepTelemetry& out,
+    bool commit_on_finish) {
+    if (has_pending_shadow()) return shadow_pending();
     std::array<std::vector<std::int32_t>,3> coordinates;
     try {
         auto& r=*runtime_.impl_; const auto start=Time::now();
@@ -380,6 +465,7 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
             append(token); forward(token);
         }
         mark(2);
+        check(r.measure_gdn(frontier,&r.tx.canonical_frontier()));
         if (actuator) require(grammar.is_complete(),"incomplete action");
         out.committed_tokens_per_weight_sweep=double(out.token_ids.size())/double(out.decode_weight_sweeps);
         if (grammar.is_complete()) {
@@ -411,20 +497,32 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
             check(cudaEventElapsedTime(&value,a.get(),b.get()));
             return double(value);
         };
+        check(r.tx.propose(length));
+        check(r.tx.verify(length));
+        if (!actuator && r.pipeline_pending) r.finish_pipeline();
+        else check(cudaStreamSynchronize(compute));
+        const auto gdn=r.gdn_metrics(true);
+        check(validate_gdn(gdn));
         if (actuator) {
-            check(r.tx.propose(length)); check(r.tx.verify(length)); check(r.tx.commit_transaction(length,{},compute));
+            check(r.tx.commit_transaction(length,{},compute));
             complete(out,*actuator,expected,false);
         } else {
-            // Wait for the final token and frame egress before publishing the
-            // shadow bank. No actuator receipt or additional frame is needed.
-            if (r.pipeline_pending) r.finish_pipeline();
-            else check(cudaStreamSynchronize(compute));
-            check(r.tx.propose(length)); check(r.tx.verify(length)); check(r.tx.commit_transaction(length,{},compute));
+            if (commit_on_finish) {
+                check(r.tx.commit_transaction(length,{},compute));
+            } else {
+                pending_shadow_commit_=out.pending_commit=true;
+                pending_shadow_len_=length;
+            }
             out.transaction=r.tx.current_transaction();
             out.transaction_phase=out.transaction.phase;
-            out.epoch=r.tx.canonical_frontier().epoch;
-            out.tape_pos=r.tx.canonical_frontier().tape_pos;
+            canonical_position(out.epoch,out.tape_pos);
         }
+        out.gdn_state_l2=gdn.state_l2;
+        out.gdn_state_rms=gdn.state_rms;
+        out.gdn_delta_l2=gdn.delta_l2;
+        out.gdn_rel_delta=gdn.rel_delta;
+        out.gdn_cosine=gdn.cosine;
+        out.gdn_max_abs=gdn.max_abs;
         for (std::size_t i=0;i<frames.size();++i) {
             const auto& events=r.frame_stages[i];
             if (captured[i]) out.capture_preprocess_ms+=ms(events[0],events[1]);
@@ -438,6 +536,7 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
     } catch (const std::exception& e) { recover(); return {host::StatusCode::kInvalidState,e.what()}; }
 }
 host::Status Session::step_recorded_replay(std::span<const abi::TokenId> tokens,clock::IActuator& actuator,StepTelemetry& out) {
+    if (has_pending_shadow()) return shadow_pending();
     try {
         auto& r=*runtime_.impl_; const auto start=Time::now();
         const auto compute=r.pipeline.compute_stream();

@@ -27,6 +27,8 @@ struct StepTelemetry {
     abi::TransactionPhase transaction_phase{};
     abi::Transaction transaction{};
     bool reconciled_match=false, frame_evidence_fresh=false;
+    double gdn_state_l2{0.0}, gdn_state_rms{0.0}, gdn_delta_l2{0.0}, gdn_rel_delta{0.0}, gdn_cosine{0.0}, gdn_max_abs{0.0};
+    bool pending_commit = false;
 };
 // One live Session per runtime; synchronous steps, no concurrent callers.
 class Session {
@@ -42,6 +44,15 @@ public:
     host::Status step_serve(SessionMode, std::span<const FrameBytes> frames,
         std::span<const abi::TokenId> prompt_tokens, std::span<const std::uint32_t> image_pad_begins,
         bool allow_thought_escape, bool enable_burst, std::uint32_t max_tokens, StepTelemetry&);
+    host::Status step_serve_shadow(SessionMode, std::span<const FrameBytes> frames,
+        std::span<const abi::TokenId> prompt_tokens, std::span<const std::uint32_t> image_pad_begins,
+        bool allow_thought_escape, bool enable_burst, std::uint32_t max_tokens, StepTelemetry&);
+    host::Status commit_shadow(abi::Transaction&, abi::Epoch&, std::uint32_t& tape_pos);
+    host::Status abort_shadow(abi::Transaction&, abi::Epoch&, std::uint32_t& tape_pos);
+    host::Status checkpoint_anchor(abi::Epoch&, std::uint32_t& tape_pos);
+    host::Status rollback_anchor(abi::Epoch&, std::uint32_t& tape_pos);
+    host::Status attenuate_gdn(float rho, double& gdn_state_l2);
+    bool has_pending_shadow() const { return pending_shadow_commit_; }
     host::Status step_recorded_replay(std::span<const abi::TokenId>,clock::IActuator&,StepTelemetry&);
     std::size_t receipt_count() const;
     abi::Epoch epoch() const;
@@ -50,11 +61,15 @@ private:
     SessionMode mode_;
     bool suffix_burst_;
     std::uint64_t step_id_=0;
+    bool pending_shadow_commit_=false;
+    std::uint32_t pending_shadow_len_=0;
+    host::Status finish_shadow(bool commit, abi::Transaction&, abi::Epoch&, std::uint32_t&);
+    void canonical_position(abi::Epoch&, std::uint32_t&) const;
     std::uint64_t capture(std::span<const unsigned char>,bool preprocess,bool await_commit = false);
     void complete(StepTelemetry&,clock::IActuator&,const abi::MotorState&,bool aborted);
     void recover() noexcept;
     host::Status step_inference(SessionMode, std::span<const FrameBytes>, std::span<const abi::TokenId>,
         std::span<const std::uint32_t>, bool allow_thought_escape, bool enable_burst, std::uint32_t max_tokens,
-        clock::IActuator*, StepTelemetry&);
+        clock::IActuator*, StepTelemetry&, bool commit_on_finish = true);
 };
 }

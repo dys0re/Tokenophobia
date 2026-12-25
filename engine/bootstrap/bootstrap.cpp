@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <numeric>
 #include <string_view>
 #include <unistd.h>
 
@@ -13,11 +14,21 @@ namespace {
 constexpr std::size_t kFullLmHeadBytes = std::size_t(248320) * 4096 * 2;
 constexpr std::size_t kResidentScratchBytes = 64ull * 1024 * 1024;
 constexpr std::size_t kSafetyHeadroomBytes = 512ull * 1024 * 1024;
+void validate_partition_usage(const RuntimeTelemetry& t,const arena::MemoryPlan& plan) {
+    const auto& frontier=plan.allocations[static_cast<std::size_t>(abi::PartitionId::FrontierBanks)];
+    require(t.frontier_bytes<=frontier.bytes,"frontier allocations exceed FrontierBanks partition");
+    if (t.scratch_bytes>plan.profile.workspace_bytes)
+        throw std::runtime_error("scratch allocations ("+std::to_string(t.scratch_bytes)+
+            " bytes) exceed workspace budget ("+std::to_string(plan.profile.workspace_bytes)+" bytes)");
+    require(t.allocated_bytes<=plan.arena_bytes,"module allocations exceed validated MemoryPlan");
+}
 }
 RuntimeTelemetry EngineRuntime::inspect(const EngineConfig& config) {
     RuntimeTelemetry t;
     check(host::probe_device(0,t.device));
-    arena::SolverOptions options; options.headroom_bytes=config.headroom_bytes;
+    arena::SolverOptions options;
+    options.headroom_bytes=config.headroom_bytes;
+    options.reserve_anchor_bank=true;
     check(arena::solve_target_profile(t.device,options,t.profile));
     // The checkpoint loader implements CompactOnly; never claim another policy.
     if (config.residency_override)
@@ -38,6 +49,17 @@ void EngineRuntime::Impl::reset_window() {
     meta.tape_pos=0; meta.rope={}; meta.grammar_state=0;
     for (auto& b:bank_memory) check(cudaMemsetAsync(b.p,0,b.storage.size(),pipeline.compute_stream()));
     check(tx.initialize(geometry,banks[0],banks[1],meta));
+    check(tx.initialize_anchor(anchor_storage));
+    anchor_recorded_state=false;
+}
+host::Status EngineRuntime::Impl::measure_gdn(const abi::FrontierView& curr, const abi::FrontierView* prev) {
+    return cortex::gdn::compute_gdn_telemetry_async(reinterpret_cast<const float*>(curr.recurrent),
+        prev ? reinterpret_cast<const float*>(prev->recurrent) : nullptr, gdn_state_size(), gdn_telemetry_dev.p,
+        static_cast<cortex::gdn::GdnTelemetryAccumulator*>(gdn_telemetry_host.data()), pipeline.compute_stream());
+}
+cortex::gdn::GdnTelemetryMetrics EngineRuntime::Impl::gdn_metrics(bool has_prev) const {
+    return cortex::gdn::finalize_gdn_telemetry(
+        *static_cast<const cortex::gdn::GdnTelemetryAccumulator*>(gdn_telemetry_host.data()), gdn_state_size(), has_prev);
 }
 void EngineRuntime::Impl::forward_tokens(std::span<const abi::TokenId> tokens,abi::FrontierView& f) {
     require(!tokens.empty() && tokens.size()<=config.max_prompt_tokens,"forward token capacity");
@@ -87,12 +109,21 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
     r.key_scales.allocate(std::size_t(cap)*32); r.value_scales.allocate(std::size_t(cap)*32);
     r.tape=cortex::tape::make_tape_view(r.keys.p,r.values.p,r.key_scales.p,r.value_scales.p,cap);
     t.tape_bytes=std::uint64_t(cap)*16512;
-    const auto bank_bytes=r.geometry.recurrent_bytes+r.geometry.conv_bytes+r.geometry.last_hidden_bytes;
-    for (unsigned i=0;i<2;++i) {
-        r.bank_memory[i].allocate(bank_bytes); auto* p=r.bank_memory[i].p;
-        r.banks[i]={addr(p),addr(p+r.geometry.recurrent_bytes),addr(p+r.geometry.recurrent_bytes+r.geometry.conv_bytes),0};
-    }
-    t.frontier_bytes=2*bank_bytes;
+    const auto& geometry=r.geometry;
+    const auto bank_bytes=geometry.recurrent_bytes+geometry.conv_bytes+geometry.last_hidden_bytes+geometry.router_state_bytes;
+    auto allocate_bank=[&](detail::Buffer<unsigned char>& bank) {
+        bank.allocate(bank_bytes);
+        auto* p=bank.p;
+        return clock::FrontierBankStorage{addr(p),addr(p+geometry.recurrent_bytes),
+            addr(p+geometry.recurrent_bytes+geometry.conv_bytes),
+            geometry.router_state_bytes?addr(p+bank_bytes-geometry.router_state_bytes):0};
+    };
+    for (unsigned i=0;i<2;++i) r.banks[i]=allocate_bank(r.bank_memory[i]);
+    r.anchor_storage=allocate_bank(r.anchor_bank);
+    t.frontier_bytes=2*bank_bytes+r.anchor_bank.storage.size();
+    r.gdn_telemetry_dev.allocate(1);
+    check(r.gdn_telemetry_host.allocate(sizeof(cortex::gdn::GdnTelemetryAccumulator)));
+    t.scratch_bytes=r.gdn_telemetry_dev.storage.size();
     static std::atomic<unsigned> serial{0};
     retina::ShmConfig shm; shm.name="/tp_engine_"+std::to_string(getpid())+"_"+std::to_string(serial++);
     shm.slot_count=t.profile.frame_ring_slots; check(r.shm.init(shm)); check(r.ring.init(r.shm));
@@ -101,6 +132,11 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
     r.pipeline_used.resize(t.profile.frame_ring_slots,false);
     r.recorded_frame.resize(Impl::frame_bytes); r.host_positions.resize(config.max_prompt_tokens);
     r.reset_window();
+    const auto compute=r.pipeline.compute_stream();
+    check(r.measure_gdn(r.tx.canonical_frontier(),&r.tx.shadow_frontier()));
+    check(r.measure_gdn(r.tx.canonical_frontier(),nullptr));
+    check(cortex::gdn::scale_gdn_state_async(reinterpret_cast<float*>(r.tx.shadow_frontier().recurrent),
+        r.gdn_state_size(),0.5f,compute));
     if (!config.recorded_replay_only) {
         for (auto& event:r.stages) check(event.create(cudaEventDefault));
         for (auto& frame:r.frame_stages) for (auto& event:frame) check(event.create(cudaEventDefault));
@@ -134,7 +170,6 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
         for (auto& p:r.positions) p.upload(r.host_positions.data(),config.max_prompt_tokens);
         // Finish default-stream uploads before switching to nonblocking compute.
         check(cudaStreamSynchronize(nullptr));
-        const auto compute=r.pipeline.compute_stream();
         check(r.tx.begin_transaction(compute));
         check(r.trunk.forward(nullptr,r.embedding.p,int(config.max_prompt_tokens),
             {addr(r.positions[0].p),addr(r.positions[1].p),addr(r.positions[2].p),config.max_prompt_tokens,0},r.tape,r.tx.shadow_frontier(),r.output.p,compute));
@@ -179,7 +214,7 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
                 1,nullptr,r.result.p,r.full_logits.p,compute));
         }
         check(r.tx.abort_transaction()); r.reset_window();
-        t.scratch_bytes=r.trunk.workspace_bytes()+r.vit.workspace_bytes()+r.merger.workspace_bytes()+r.head.gpu_scratch_bytes()+512*4;
+        t.scratch_bytes+=r.trunk.workspace_bytes()+r.vit.workspace_bytes()+r.merger.workspace_bytes()+r.head.gpu_scratch_bytes()+512*4;
         t.scratch_bytes+=r.compact_logits.storage.size()+r.full_head.gpu_scratch_bytes()+r.full_logits.storage.size();
         t.scratch_bytes+=r.ids.storage.size()+r.mask.storage.size()+r.result.storage.size()+r.embedding.storage.size()+r.output.storage.size();
         for (auto& p:r.positions) t.scratch_bytes+=p.storage.size();
@@ -193,9 +228,31 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
     t.allocated_bytes=t.tape_bytes+t.frontier_bytes+(config.recorded_replay_only?0:t.lexicon_weight_bytes)+t.scratch_bytes+r.visual_weights.allocation_bytes()+r.checkpoint.allocation_bytes();
     // Existing module owners allocate their static workspaces at boot; do not
     // allocate a second unused Arena image over those same resident payloads.
-    require(t.allocated_bytes<=t.memory_plan_bytes,"module allocations exceed validated MemoryPlan");
-    // The optional full head is admitted against measured free VRAM after the base plan.
-    if (t.full_head_resident) t.allocated_bytes+=kFullLmHeadBytes;
+    arena::MemoryPlan plan;
+    check(arena::build_memory_plan(t.profile,plan));
+    validate_partition_usage(t,plan);
+    // Budget the optional head in a validated resident plan while keeping the
+    // checkpoint loader's compact profile. Fit the partition plan within the
+    // device budget after the external reserve. Check physical headroom against
+    // cudaMemGetInfo at SEAL because the engine allocates only live payloads.
+    if (t.full_head_resident) {
+        auto profile=t.profile;
+        profile.residency=abi::ResidencyPolicy::FullLmHeadResident;
+        const auto budget=profile.vram_budget_bytes-profile.external_reserve;
+        std::vector<std::uint64_t> sizes;
+        check(arena::partition_sizes(profile,sizes));
+        const auto planned=std::accumulate(sizes.begin(),sizes.end(),std::uint64_t{512}*sizes.size());
+        if (planned>budget) {
+            const auto trim=abi::align_up_u64(planned-budget);
+            require(trim<=profile.workspace_bytes-64*256,"resident head exceeds workspace budget");
+            profile.workspace_bytes-=trim;
+        }
+        check(arena::build_memory_plan(profile,plan));
+        t.allocated_bytes+=kFullLmHeadBytes;
+        validate_partition_usage(t,plan);
+        t.memory_plan_bytes=plan.arena_bytes;
+        t.profile.workspace_bytes=profile.workspace_bytes;
+    }
     check(cudaStreamSynchronize(r.pipeline.compute_stream())); std::size_t free{},total{}; check(cudaMemGetInfo(&free,&total));
     const auto reserve=config.headroom_bytes?config.headroom_bytes:
         (t.full_head_resident?kSafetyHeadroomBytes:t.device.usable_vram_bytes/100*9);

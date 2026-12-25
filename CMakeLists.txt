@@ -70,7 +70,7 @@ if(TP_PHASE GREATER_EQUAL 1)
   add_subdirectory(cortex/ops)
   add_library(tp_attention STATIC cortex/attention/full_attention.cu)
   target_link_libraries(tp_attention PUBLIC tp_ops CUDA::cublas)
-  add_library(tp_gdn STATIC cortex/gdn/gdn_ops.cu)
+  add_library(tp_gdn STATIC cortex/gdn/gdn_ops.cu cortex/gdn/gdn_telemetry.cu)
   target_link_libraries(tp_gdn PUBLIC tp_ops)
   add_library(tp_scan STATIC cortex/scan/gdn_scan.cu)
   target_link_libraries(tp_scan PUBLIC tp_gdn)
@@ -278,6 +278,16 @@ if(TP_PHASE GREATER_EQUAL 3)
       endforeach()
       add_test(NAME tp_m7_serve_ipc_e2e COMMAND tp_m7_serve_ipc_e2e "$<TARGET_FILE:tp_engine>"
         "${TP_MODEL_DIR}" "${PROJECT_BINARY_DIR}/gate2" "${PROJECT_SOURCE_DIR}/tests/data/m3_desktop.bgrx")
+      add_executable(tp_m10_observability_tx_e2e tests/m10_observability_tx_e2e.cu)
+      target_link_libraries(tp_m10_observability_tx_e2e PRIVATE tp_engine_lib tp_m1_allocation_audit ${CMAKE_DL_LIBS})
+      target_compile_options(tp_m10_observability_tx_e2e PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+      set_target_properties(tp_m10_observability_tx_e2e PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+      add_dependencies(tp_m10_observability_tx_e2e tp_engine)
+      add_test(NAME tp_m10_observability_tx_e2e COMMAND tp_m10_observability_tx_e2e "$<TARGET_FILE:tp_engine>"
+        "${TP_MODEL_DIR}" "${PROJECT_BINARY_DIR}/gate2" "${PROJECT_SOURCE_DIR}/tests/data/m3_desktop.bgrx")
+      set_tests_properties(tp_m10_observability_tx_e2e PROPERTIES
+        FIXTURES_REQUIRED m2_goldens RESOURCE_LOCK tp_gpu TIMEOUT 900
+        ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:tp_m1_allocation_audit>;TP_REQUIRE_M1_AUDIT=1")
       add_test(NAME tp_m4_burst_e2e COMMAND tp_m4_burst_e2e "${TP_MODEL_DIR}" "${PROJECT_BINARY_DIR}/gate2")
       add_test(NAME tp_m4_engine_e2e COMMAND tp_m4_engine_e2e "${TP_MODEL_DIR}"
         "${PROJECT_BINARY_DIR}/gate2" "${PROJECT_SOURCE_DIR}/tests/data/m3_desktop.bgrx")
