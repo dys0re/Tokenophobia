@@ -25,6 +25,13 @@ public:
                             int m, const __nv_bfloat16* x, __nv_bfloat16* y,
                             void* workspace, std::size_t bytes, int tile_rows=0, cudaStream_t = nullptr);
     tp::host::Status run(Nvfp4Weight, const __nv_bfloat16*, __nv_bfloat16*, cudaStream_t = nullptr) const;
+    bool single_tile() const noexcept { return ready_ && tile_rows_==n_; }
+    std::size_t expanded_bytes() const noexcept { return std::size_t(n_)*std::size_t(k_)*sizeof(__nv_bfloat16); }
+    tp::host::Status expand(const Nvfp4Weight&, __nv_bfloat16* tile, std::size_t tile_capacity,
+                           cudaStream_t = nullptr) const;
+    tp::host::Status run_expanded(const Nvfp4Weight&, const __nv_bfloat16* x, const __nv_bfloat16* tile,
+                                 __nv_bfloat16* y, void* slot_base, std::size_t slot_bytes,
+                                 cudaStream_t = nullptr) const;
 private:
     Bf16GemmPlan main_, tail_;
     __nv_bfloat16* tile_{};

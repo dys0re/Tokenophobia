@@ -426,7 +426,8 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
                 check(cudaMemcpyAsync(r.positions[axis].p,coordinates[axis].data()+offset,
                     count*sizeof(std::int32_t),cudaMemcpyHostToDevice,compute));
             check(r.trunk.forward(nullptr,r.embedding.p,int(count),
-                {addr(r.positions[0].p),addr(r.positions[1].p),addr(r.positions[2].p),unsigned(count),0},r.tape,frontier,r.output.p,compute));
+                {addr(r.positions[0].p),addr(r.positions[1].p),addr(r.positions[2].p),unsigned(count),0},
+                r.tape,frontier,r.output.p,compute,cortex::trunk::OutputRows::Last));
             frontier.rope.position_delta=logical-frontier.tape_pos;
             offset=end;
         }

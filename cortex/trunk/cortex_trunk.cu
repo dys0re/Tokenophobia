@@ -126,18 +126,76 @@ Status fp8_tape_attention(const abi::TapeView& view,unsigned layer,
         unsigned(t),unsigned(past),unsigned(past)+unsigned(t),stream);
 }
 CortexTrunk::~CortexTrunk() { free(); }
+bool CortexTrunk::reserve_dequant_overlap(std::size_t budget_bytes,std::size_t headroom_bytes) {
+    if (dequant_.double_buffer_enabled) return true;
+    if (!workspace_ || max_seq_len_<=8 || budget_bytes<tile_bytes) return false;
+    std::size_t free_bytes{},total_bytes{};
+    check(cudaMemGetInfo(&free_bytes,&total_bytes));
+    if (free_bytes<tile_bytes || free_bytes-tile_bytes<headroom_bytes) return false;
+    const auto startup=[&] {
+        auto status=cudaMalloc(&dequant_.slots[1],tile_bytes);
+        if (status!=cudaSuccess) return status;
+        dequant_.slots[0]=Workspace(workspace_,max_seq_len_).tile;
+        status=cudaStreamCreateWithFlags(&dequant_.stream,cudaStreamNonBlocking);
+        if (status!=cudaSuccess) return status;
+        for (int slot=0;slot<2;++slot) {
+            status=cudaEventCreateWithFlags(&dequant_.dequant_done[slot],cudaEventDisableTiming);
+            if (status!=cudaSuccess) return status;
+            status=cudaEventCreateWithFlags(&dequant_.gemm_done[slot],cudaEventDisableTiming);
+            if (status!=cudaSuccess) return status;
+        }
+        return cudaSuccess;
+    }();
+    if (startup!=cudaSuccess) {
+        release_dequant_overlap();
+        if (startup==cudaErrorMemoryAllocation) {
+            cudaGetLastError();
+            return false;
+        }
+        check(startup);
+    }
+    workspace_bytes_+=tile_bytes;
+    dequant_.double_buffer_enabled=true;
+    return true;
+}
+void CortexTrunk::release_dequant_overlap() noexcept {
+    if (dequant_.stream) cudaStreamSynchronize(dequant_.stream);
+    for (int slot=0;slot<2;++slot) {
+        if (dequant_.slot_has_pending_gemm[slot]) cudaEventSynchronize(dequant_.gemm_done[slot]);
+        if (dequant_.gemm_done[slot]) cudaEventDestroy(dequant_.gemm_done[slot]);
+        if (dequant_.dequant_done[slot]) cudaEventDestroy(dequant_.dequant_done[slot]);
+    }
+    if (dequant_.stream) cudaStreamDestroy(dequant_.stream);
+    if (dequant_.slots[1]) cudaFree(dequant_.slots[1]);
+    if (dequant_.double_buffer_enabled) workspace_bytes_-=tile_bytes;
+    dequant_={};
+}
 void CortexTrunk::free() noexcept {
+    release_dequant_overlap();
     buckets_.clear();
     if (blas_) cublasDestroy(blas_);
     if (workspace_) cudaFree(workspace_);
     attention_context_={};
     workspace_=nullptr; blas_=nullptr; workspace_bytes_=0; max_seq_len_=0; attention_=nullptr; weights_={};
 }
-void CortexTrunk::initialize(const TrunkWeights& w,int max_seq_len,KVAttention adapter) {
+void CortexTrunk::initialize(const TrunkWeights& w,int max_seq_len,KVAttention adapter,bool reserve_overlap) {
     if (workspace_ || max_seq_len<=0 || max_seq_len>262144 || !adapter || !w.embedding || !w.final_norm)
         throw std::runtime_error("invalid trunk initialization");
     try {
         weights_=w; max_seq_len_=max_seq_len; attention_=adapter;
+        enable_dequant_overlap_=true;
+        auto projection=projections_.begin();
+        for (int l=0;l<32;++l) {
+            const auto& layer=weights_.layers[l];
+            if (l%4!=3) {
+                *projection++=&layer.qkv;
+                *projection++=&layer.z;
+                *projection++=&layer.out;
+            }
+            *projection++=&layer.gate;
+            *projection++=&layer.up;
+            *projection++=&layer.down;
+        }
         int ordinal=0; check(cudaGetDevice(&ordinal));
         auto probe=host::probe_device(ordinal,attention_context_.device);
         if (!probe) throw std::runtime_error(probe.message());
@@ -196,11 +254,13 @@ void CortexTrunk::initialize(const TrunkWeights& w,int max_seq_len,KVAttention a
             }
         }
         check(cudaStreamSynchronize(nullptr));
+        if (reserve_overlap) reserve_dequant_overlap(tile_bytes,1ull<<30);
     } catch (...) { free(); throw; }
 }
 #define TP_TRY(expr) do { auto tp_status=(expr); if (!tp_status) return tp_status; } while (false)
 Status CortexTrunk::forward(const std::uint32_t* ids,const B* embedding,int t,
-    const abi::PositionPlan& pos,const abi::TapeView& tape,abi::FrontierView& f,B* output,cudaStream_t s) {
+    const abi::PositionPlan& pos,const abi::TapeView& tape,abi::FrontierView& f,B* output,cudaStream_t s,
+    OutputRows output_rows) {
     if (!workspace_ || t<=0 || t>max_seq_len_ || bool(ids)==bool(embedding) || !output ||
         !f.recurrent || !f.convolution || !f.last_hidden || pos.count<unsigned(t) ||
         !pos.positions_t || !pos.positions_h || !pos.positions_w || f.tape_pos>tape.capacity ||
@@ -226,15 +286,79 @@ Status CortexTrunk::forward(const std::uint32_t* ids,const B* embedding,int t,
         for (auto& b:buckets_) if (b->rows>=t) { bucket=b.get(); break; }
         if (!bucket) return invalid("missing trunk prefill bucket");
     }
-    auto nv=[&](ops::Nvfp4Weight w,const B* x,B* y) {
+    const bool use_last_row=output_rows==OutputRows::Last && t>8 && attention_==fp8_tape_attention;
+    const bool track_slots=bucket && dequant_.double_buffer_enabled;
+    const bool overlap=track_slots && enable_dequant_overlap_ && bucket->qkv.single_tile() &&
+                       bucket->square.single_tile() && bucket->expand.single_tile() && bucket->down.single_tile();
+    const auto proj_count=use_last_row ? projection_count-3 : projection_count;
+    std::size_t proj_idx=0;
+    // A failed enqueue may leave a prefetched tile without a consumer event.
+    struct DrainOnError {
+        cudaStream_t dequant,compute;
+        ~DrainOnError() {
+            if (dequant) {
+                cudaStreamSynchronize(dequant);
+                cudaStreamSynchronize(compute);
+            }
+        }
+    } drain{track_slots ? dequant_.stream : nullptr,s};
+    auto prefetch=[&](std::size_t idx) -> Status {
+        const auto slot=idx&1;
+        const auto& weight=*projections_[idx];
+        if (dequant_.slot_has_pending_gemm[slot])
+            TP_TRY(Status::cuda(cudaStreamWaitEvent(dequant_.stream,dequant_.gemm_done[slot],0),"prefill slot reuse"));
+        TP_TRY(bucket->plan(weight).expand(weight,static_cast<B*>(dequant_.slots[slot]),tile_bytes,dequant_.stream));
+        return Status::cuda(cudaEventRecord(dequant_.dequant_done[slot],dequant_.stream),"prefill expansion complete");
+    };
+    if (overlap) TP_TRY(prefetch(0));
+    auto nv=[&](const ops::Nvfp4Weight& w,const B* x,B* y) -> Status {
         if (!bucket) return ops::nvfp4_gemv_decode(w,x,y,t,s);
-        const auto& plan=w.k==12288 ? bucket->down : w.n==12288 ? bucket->expand :
-                         w.n==8192 ? bucket->qkv : bucket->square;
-        return plan.run(w,x,y,s);
+        const auto& plan=bucket->plan(w);
+        if (!overlap) return plan.run(w,x,y,s);
+        if (proj_idx>=proj_count || projections_[proj_idx]!=&w) return invalid("prefill projection order mismatch");
+        const auto slot=proj_idx&1;
+        TP_TRY(Status::cuda(cudaStreamWaitEvent(s,dequant_.dequant_done[slot],0),"prefill wait for expansion"));
+        if (proj_idx+1<proj_count) TP_TRY(prefetch(proj_idx+1));
+        auto* base=dequant_.slots[slot];
+        TP_TRY(plan.run_expanded(w,x,static_cast<const B*>(base),y,base,tile_bytes,s));
+        TP_TRY(Status::cuda(cudaEventRecord(dequant_.gemm_done[slot],s),"prefill GEMM complete"));
+        dequant_.slot_has_pending_gemm[slot]=true;
+        ++proj_idx;
+        return {};
     };
     TP_TRY(norm(hidden,weights_.layers[0].input_norm,ws.nx,t,4096));
     for (int l=0;l<32;++l) {
         const auto& w=weights_.layers[l];
+        if (l==31 && use_last_row) {
+            constexpr unsigned layer=7;
+            const auto past=f.tape_pos, count=unsigned(t);
+            TP_TRY(linear(ws.nx,w.k_proj,ws.k,4096,1024));
+            TP_TRY(linear(ws.nx,w.v_proj,ws.v,4096,1024));
+            TP_TRY(norm(ws.k,w.k_norm,ws.k,t*4,256));
+            TP_TRY(rope::mrope_bf16(ws.k,ws.k,t,4,pos,s));
+            TP_TRY(tape::tape_append_kv_bf16(tape,layer,past,count,ws.k,ws.v,s));
+
+            auto last_pos=pos;
+            const auto offset=std::uint64_t(t-1)*sizeof(std::int32_t);
+            last_pos.positions_t+=offset; last_pos.positions_h+=offset; last_pos.positions_w+=offset;
+            last_pos.count=1;
+            const auto last_row=std::size_t(t-1)*4096;
+            TP_TRY(dense(blas_,ws.nx+last_row,w.q_proj,ws.qkv,1,4096,8192));
+            TP_TRY(attention::split_q_gate_bf16(ws.qkv,ws.q,ws.z,1,16,256,s));
+            TP_TRY(norm(ws.q,w.q_norm,ws.q,16,256));
+            TP_TRY(rope::mrope_bf16(ws.q,ws.q,1,16,last_pos,s));
+            TP_TRY(tape::tape_gqa_attention_bf16(tape,attention_context_.device,attention_context_.workspace,
+                layer,ws.q,ws.context,1,past+count-1,past+count,s));
+            TP_TRY(attention::apply_output_gate_bf16(ws.context,ws.z,ws.gated,4096,s));
+            TP_TRY(dense(blas_,ws.gated,w.o_proj,ws.projection,1,4096,4096));
+            TP_TRY(norm::residual_add_rmsnorm_bf16(hidden+last_row,ws.projection,w.post_norm,next,ws.nx,1,s));
+            TP_TRY(ops::nvfp4_gemv_decode(w.gate,ws.nx,ws.gate,1,s));
+            TP_TRY(ops::nvfp4_gemv_decode(w.up,ws.nx,ws.up,1,s));
+            TP_TRY(norm::swiglu_bf16(ws.gate,ws.up,ws.gate,12288,s));
+            TP_TRY(ops::nvfp4_gemv_decode(w.down,ws.gate,ws.projection,1,s));
+            TP_TRY(norm::residual_add_rmsnorm_bf16(next,ws.projection,weights_.final_norm,ws.hidden,output+last_row,1,s));
+            break;
+        }
         if (l%4==3) {
             TP_TRY(linear(ws.nx,w.q_proj,ws.qkv,4096,8192));
             TP_TRY(linear(ws.nx,w.k_proj,ws.k,4096,1024));
@@ -278,8 +402,16 @@ Status CortexTrunk::forward(const std::uint32_t* ids,const B* embedding,int t,
         const auto* weight=last ? weights_.final_norm : weights_.layers[l+1].input_norm;
         TP_TRY(norm::residual_add_rmsnorm_bf16(next,ws.projection,weight,hidden,last ? output : ws.nx,t,s));
     }
+    if (overlap && proj_idx!=proj_count) return invalid("prefill projection count mismatch");
+    if (track_slots && !overlap) {
+        // A subsequent overlapped forward can prime slot zero before compute
+        // reaches the end of this serialized forward.
+        TP_TRY(Status::cuda(cudaEventRecord(dequant_.gemm_done[0],s),"serialized prefill complete"));
+        dequant_.slot_has_pending_gemm[0]=true;
+    }
     TP_TRY(Status::cuda(cudaMemcpyAsync(reinterpret_cast<void*>(f.last_hidden),output+std::size_t(t-1)*4096,8192,cudaMemcpyDeviceToDevice,s),"last hidden"));
     f.tape_pos+=unsigned(t);
+    drain.dequant=nullptr;
     return {};
 }
 #undef TP_TRY

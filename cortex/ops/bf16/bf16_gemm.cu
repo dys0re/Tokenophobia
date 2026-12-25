@@ -121,12 +121,18 @@ Status Bf16GemmPlan::prepare(const abi::DeviceSpec& spec, const abi::TargetProfi
 #undef TP_LT
 }
 Status Bf16GemmPlan::run(const __nv_bfloat16* x, const __nv_bfloat16* w, void* y, cudaStream_t stream) const {
+    return run_with_workspace(x,w,y,workspace_,workspace_bytes_,stream);
+}
+Status Bf16GemmPlan::run_with_workspace(const __nv_bfloat16* x, const __nv_bfloat16* w, void* y,
+                                       void* workspace, std::size_t bytes, cudaStream_t stream) const {
     if (!ready_ || !x || !w || !y || alignment(x)<align_x_ || alignment(w)<align_w_ || alignment(y)<align_y_)
         return {StatusCode::kInvalidPlan,"GEMM unprepared or buffer alignment drift"};
+    if (bytes<workspace_bytes_ || (bytes && (!workspace || alignment(workspace)<256)))
+        return {StatusCode::kInvalidPlan,"GEMM workspace too small or misaligned"};
     int current=-1; auto s=Status::cuda(cudaGetDevice(&current),"GEMM current device"); if (!s) return s;
     if (current!=ordinal_) return {StatusCode::kInvalidPlan,"GEMM plan used on another device"};
     const float alpha=1, beta=0;
-    return lt(cublasLtMatmul(handle_,op_,&alpha,x,a_,w,b_,&beta,y,c_,y,c_,&algo_,workspace_,workspace_bytes_,stream),"cached GEMM");
+    return lt(cublasLtMatmul(handle_,op_,&alpha,x,a_,w,b_,&beta,y,c_,y,c_,&algo_,workspace,workspace_bytes_,stream),"cached GEMM");
 }
 Status bf16_gemm(const Bf16GemmPlan& p,const __nv_bfloat16* x,const __nv_bfloat16* w,void* y,cudaStream_t s) {
     return p.run(x,w,y,s);

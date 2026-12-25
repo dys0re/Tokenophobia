@@ -291,6 +291,13 @@ if(TP_PHASE GREATER_EQUAL 3)
       add_test(NAME tp_m4_burst_e2e COMMAND tp_m4_burst_e2e "${TP_MODEL_DIR}" "${PROJECT_BINARY_DIR}/gate2")
       add_test(NAME tp_m4_engine_e2e COMMAND tp_m4_engine_e2e "${TP_MODEL_DIR}"
         "${PROJECT_BINARY_DIR}/gate2" "${PROJECT_SOURCE_DIR}/tests/data/m3_desktop.bgrx")
+      foreach(case prefill seal)
+        add_test(NAME tp_m15_${case}_e2e COMMAND tp_m4_engine_e2e "${TP_MODEL_DIR}"
+          "${PROJECT_BINARY_DIR}/gate2" "${PROJECT_SOURCE_DIR}/tests/data/m3_desktop.bgrx" --m15-${case})
+        set_tests_properties(tp_m15_${case}_e2e PROPERTIES
+          FIXTURES_REQUIRED m2_goldens RESOURCE_LOCK tp_gpu TIMEOUT 1800
+          ENVIRONMENT "CUDA_MODULE_LOADING=LAZY;LD_PRELOAD=$<TARGET_FILE:tp_m1_allocation_audit>;TP_REQUIRE_M1_AUDIT=1")
+      endforeach()
       add_test(NAME tp_engine_replay_10k COMMAND tp_engine --mode replay-10k
         --lexicon "${PROJECT_BINARY_DIR}/gate2/motor.tplexicon" --tokenizer "${TP_MODEL_DIR}/tokenizer.json")
       set_tests_properties(tp_m4_burst_e2e tp_m4_engine_e2e tp_m7_serve_ipc_e2e tp_engine_replay_10k PROPERTIES

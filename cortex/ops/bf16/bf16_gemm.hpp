@@ -24,6 +24,9 @@ public:
                             const __nv_bfloat16* x, const __nv_bfloat16* w, void* y,
                             void* workspace, std::size_t workspace_bytes, cudaStream_t = nullptr);
     tp::host::Status run(const __nv_bfloat16*, const __nv_bfloat16*, void*, cudaStream_t = nullptr) const;
+    tp::host::Status run_with_workspace(const __nv_bfloat16* x, const __nv_bfloat16* w, void* y,
+                                        void* workspace, std::size_t workspace_bytes,
+                                        cudaStream_t = nullptr) const;
     const GemmShape& shape() const { return shape_; }
     const abi::DeviceSpec& device_spec() const { return spec_; }
     bool ready() const { return ready_; }

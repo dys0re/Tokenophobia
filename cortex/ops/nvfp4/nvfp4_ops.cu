@@ -315,6 +315,20 @@ Status Nvfp4PrefillPlan::run(Nvfp4Weight w,const __nv_bfloat16* x,__nv_bfloat16*
     }
     return {};
 }
+Status Nvfp4PrefillPlan::expand(const Nvfp4Weight& w,__nv_bfloat16* tile,std::size_t capacity,cudaStream_t stream) const {
+    if (!single_tile() || !valid(w) || w.n!=n_ || w.k!=k_ || !tile ||
+        !aligned(tile,alignof(__nv_bfloat16)) || capacity<expanded_bytes())
+        return {StatusCode::kInvalidPlan,"invalid NVFP4 expansion slot or shape"};
+    return nvfp4_dequant(w,tile,abi::DType::BF16,stream);
+}
+Status Nvfp4PrefillPlan::run_expanded(const Nvfp4Weight& w,const __nv_bfloat16* x,const __nv_bfloat16* tile,
+                                     __nv_bfloat16* y,void* slot,std::size_t bytes,cudaStream_t stream) const {
+    // Match prepare's workspace alignment for matrices with an unaligned size.
+    const auto expanded=abi::align_up_u64(expanded_bytes());
+    if (!single_tile() || !valid(w) || w.n!=n_ || w.k!=k_ || !slot || slot!=tile || bytes<expanded)
+        return {StatusCode::kInvalidPlan,"invalid expanded NVFP4 GEMM slot or shape"};
+    return main_.run_with_workspace(x,tile,y,static_cast<char*>(slot)+expanded,bytes-expanded,stream);
+}
 Status nvfp4_gemm_prefill(const Nvfp4PrefillPlan& p,Nvfp4Weight w,const __nv_bfloat16* x,__nv_bfloat16* y,cudaStream_t s) {
     return p.run(w,x,y,s);
 }

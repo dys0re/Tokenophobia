@@ -14,6 +14,7 @@ namespace {
 constexpr std::size_t kFullLmHeadBytes = std::size_t(248320) * 4096 * 2;
 constexpr std::size_t kResidentScratchBytes = 64ull * 1024 * 1024;
 constexpr std::size_t kSafetyHeadroomBytes = 512ull * 1024 * 1024;
+constexpr std::size_t kOverlapHeadroomBytes = 1ull << 30;
 void validate_partition_usage(const RuntimeTelemetry& t,const arena::MemoryPlan& plan) {
     const auto& frontier=plan.allocations[static_cast<std::size_t>(abi::PartitionId::FrontierBanks)];
     require(t.frontier_bytes<=frontier.bytes,"frontier allocations exceed FrontierBanks partition");
@@ -74,7 +75,8 @@ void EngineRuntime::Impl::forward_tokens(std::span<const abi::TokenId> tokens,ab
     check(cudaMemcpyAsync(ids.p,src,tokens.size_bytes(),cudaMemcpyHostToDevice,stream));
     check(cudaMemcpyAsync(positions[0].p,pos,tokens.size()*4,cudaMemcpyHostToDevice,stream));
     check(trunk.forward(ids.p,nullptr,int(tokens.size()),
-        {addr(positions[0].p),addr(positions[0].p),addr(positions[0].p),unsigned(tokens.size()),0},tape,f,output.p,stream));
+        {addr(positions[0].p),addr(positions[0].p),addr(positions[0].p),unsigned(tokens.size()),0},
+        tape,f,output.p,stream,cortex::trunk::OutputRows::All));
 }
 void EngineRuntime::Impl::forward_token(abi::TokenId token) {
     forward_tokens(std::span(&token,1),tx.shadow_frontier());
@@ -133,6 +135,11 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
     r.recorded_frame.resize(Impl::frame_bytes); r.host_positions.resize(config.max_prompt_tokens);
     r.reset_window();
     const auto compute=r.pipeline.compute_stream();
+    auto warm_prefill=[&](unsigned rows) {
+        check(r.trunk.forward(nullptr,r.embedding.p,int(rows),
+            {addr(r.positions[0].p),addr(r.positions[1].p),addr(r.positions[2].p),rows,0},
+            r.tape,r.tx.shadow_frontier(),r.output.p,compute,cortex::trunk::OutputRows::Last));
+    };
     check(r.measure_gdn(r.tx.canonical_frontier(),&r.tx.shadow_frontier()));
     check(r.measure_gdn(r.tx.canonical_frontier(),nullptr));
     check(cortex::gdn::scale_gdn_state_async(reinterpret_cast<float*>(r.tx.shadow_frontier().recurrent),
@@ -171,8 +178,7 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
         // Finish default-stream uploads before switching to nonblocking compute.
         check(cudaStreamSynchronize(nullptr));
         check(r.tx.begin_transaction(compute));
-        check(r.trunk.forward(nullptr,r.embedding.p,int(config.max_prompt_tokens),
-            {addr(r.positions[0].p),addr(r.positions[1].p),addr(r.positions[2].p),config.max_prompt_tokens,0},r.tape,r.tx.shadow_frontier(),r.output.p,compute));
+        warm_prefill(config.max_prompt_tokens);
         const auto warm_count=std::min({8u,config.max_prompt_tokens,cap});
         if (warm_count) {
             const std::array<abi::TokenId,8> warm{248079,248079,248079,248079,248079,248079,248079,248078};
@@ -254,9 +260,60 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
         t.memory_plan_bytes=plan.arena_bytes;
         t.profile.workspace_bytes=profile.workspace_bytes;
     }
-    check(cudaStreamSynchronize(r.pipeline.compute_stream())); std::size_t free{},total{}; check(cudaMemGetInfo(&free,&total));
+    check(cudaStreamSynchronize(compute));
+    std::size_t free{},total{};
     const auto reserve=config.headroom_bytes?config.headroom_bytes:
         (t.full_head_resident?kSafetyHeadroomBytes:t.device.usable_vram_bytes/100*9);
+    // Admit the optional slot against the final partition plan and live device
+    // budget, after all required owners (including the resident head) warmed up.
+    const auto overlap_reserve=std::max<std::size_t>(reserve,kOverlapHeadroomBytes);
+    const auto overlap_budget=std::min(plan.profile.workspace_bytes-t.scratch_bytes,plan.arena_bytes-t.allocated_bytes);
+    const auto trunk_bytes=r.trunk.workspace_bytes();
+    if (r.trunk.reserve_dequant_overlap(overlap_budget,overlap_reserve)) {
+        const auto rows=std::min(896u,config.max_prompt_tokens);
+        check(cudaMemcpyAsync(r.positions[0].p,r.host_positions.data(),rows*sizeof(std::int32_t),
+            cudaMemcpyHostToDevice,compute));
+        // Warm the new stream and both slots before comparing the same prefill
+        // on serialized and overlapped paths.
+        check(r.tx.begin_transaction(compute));
+        warm_prefill(rows);
+        check(r.tx.abort_transaction());
+
+        host::CudaEvent begin,end;
+        check(begin.create(cudaEventDefault));
+        check(end.create(cudaEventDefault));
+        auto time_prefill=[&](bool overlap) {
+            r.trunk.set_dequant_overlap(overlap);
+            check(r.tx.begin_transaction(compute));
+            check(cudaEventRecord(begin.get(),compute));
+            // The dequant stream can start as soon as forward enqueues work.
+            check(cudaEventSynchronize(begin.get()));
+            warm_prefill(rows);
+            check(cudaEventRecord(end.get(),compute));
+            check(cudaEventSynchronize(end.get()));
+            float ms{};
+            check(cudaEventElapsedTime(&ms,begin.get(),end.get()));
+            check(r.tx.abort_transaction());
+            return ms;
+        };
+        // Reverse the trial order on the second pair to balance startup drift.
+        const float serialized_first=time_prefill(false);
+        const float overlap_first=time_prefill(true);
+        const float overlap_second=time_prefill(true);
+        const float serialized_second=time_prefill(false);
+        const float serialized_ms=(serialized_first+serialized_second)*0.5f;
+        const float overlap_ms=(overlap_first+overlap_second)*0.5f;
+        r.trunk.set_dequant_overlap(true);
+        r.reset_window();
+        check(cudaStreamSynchronize(compute));
+        check(cudaMemGetInfo(&free,&total));
+        if (!(overlap_ms+1.0f<serialized_ms) || free<overlap_reserve) r.trunk.release_dequant_overlap();
+        const auto extra=r.trunk.workspace_bytes()-trunk_bytes;
+        t.scratch_bytes+=extra;
+        t.allocated_bytes+=extra;
+        validate_partition_usage(t,plan);
+    }
+    check(cudaMemGetInfo(&free,&total));
     require(free>=reserve,"boot violates device headroom"); t.free_bytes_at_seal=free; t.sealed=true;
 }
 EngineRuntime::~EngineRuntime() = default;
