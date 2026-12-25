@@ -244,6 +244,9 @@ void test_session(const std::filesystem::path& model, const std::filesystem::pat
             "accepted a missing anchor or shadow");
         check(shadow(first));
         check_gdn(first);
+        require(first.vision_cache_hits == 0 && first.vision_cache_misses == 1 &&
+            std::isfinite(first.capture_preprocess_ms) && first.capture_preprocess_ms > 0 &&
+            std::isfinite(first.vision_ms) && first.vision_ms > 0, "missing cold persistent vision telemetry");
         require(first.pending_commit && first.transaction_phase == Phase::Verified &&
             first.epoch == 0 && first.tape_pos == 0, "shadow step changed the canonical cursor");
         require(first.gdn_delta_l2 == first.gdn_state_l2 && first.gdn_rel_delta == 0 && first.gdn_cosine == 0,
@@ -256,6 +259,9 @@ void test_session(const std::filesystem::path& model, const std::filesystem::pat
         check(session.attenuate_gdn(1.0f, l2));
         require(l2 == 0.0, "abort published speculative recurrent state");
         check(shadow(retry));
+        require(retry.vision_cache_hits == 1 && retry.vision_cache_misses == 0 &&
+            retry.capture_preprocess_ms == 0 && std::isfinite(retry.vision_ms) && retry.vision_ms >= 0,
+            "persistent cache hit after abort reported incorrect vision telemetry");
         require(first.token_ids == retry.token_ids && same_bits(first.action_start_logit, retry.action_start_logit) &&
             same_bits(first.thought_start_logit, retry.thought_start_logit), "abort/retry changed tokens or logits");
         check(session.commit_shadow(tx, epoch, tape));
@@ -296,6 +302,10 @@ void test_session(const std::filesystem::path& model, const std::filesystem::pat
         check(session.reset());
         require(!session.has_pending_shadow() && !session.abort_shadow(tx, epoch, tape) &&
             !session.rollback_anchor(epoch, tape), "reset retained a pending shadow or anchor");
+        check(shadow(scratch));
+        require(scratch.vision_cache_hits == 0 && scratch.vision_cache_misses == 1,
+            "reset retained the vision cache");
+        check(session.abort_shadow(tx, epoch, tape));
         check(advance(scratch));
         require(scratch.tape_pos == delta_prompt.size() + scratch.token_ids.size(), "reset retained the tape cursor");
     }

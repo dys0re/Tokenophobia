@@ -84,11 +84,12 @@ U legacy_splits(const abi::DeviceSpec& dev, U q, U ctx) {
 }
 U decode_splits(const abi::DeviceSpec& dev,U q,U ctx) {
     if (ctx<=128) return 1;
-    return std::min((ctx+63)/64,std::max(U{1},(U{dev.sm_count}*24+q*16-1)/(q*16)));
+    return std::min((ctx+63)/64,std::max(U{1},(U{dev.sm_count}*24+q*4-1)/(q*4)));
 }
 using BF = __nv_bfloat16;
 constexpr int kStride=264;
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 890
 __device__ std::uint32_t fp8_pair_to_bf16(std::uint32_t packed) {
     // Two E4M3 bytes in separate 16-bit lanes. Normal numbers need only an
     // exponent rebias and mantissa shift. A byte lookup covers subnormals.
@@ -103,6 +104,8 @@ __device__ std::uint32_t fp8_pair_to_bf16(std::uint32_t packed) {
     unsigned nan=__vcmpeq2(mag,0x007f007f);
     return (bits&~nan)|(0x7fc07fc0&nan)|((packed&0x00800080)<<8);
 }
+
+#endif
 
 __device__ uint2 load_matrix_a(const BF* ptr, unsigned& a2, unsigned& a3) {
     uint2 a;
@@ -203,8 +206,19 @@ __global__ void __launch_bounds__(QueryRows*4,2) tiled_attention(abi::TapeView t
                 }
             }
             auto convert=[](std::uint32_t p) {
+#if __CUDA_ARCH__ >= 890
+                auto pair=[](unsigned x) {
+                    __half2 h(__nv_cvt_fp8x2_to_halfraw2(x,__NV_E4M3));
+                    __nv_bfloat162 bf=__float22bfloat162_rn(__half22float2(h));
+                    unsigned bits;
+                    memcpy(&bits,&bf,sizeof(bits));
+                    return bits;
+                };
+                return make_uint2(pair(p),pair(p>>16));
+#else
                 return make_uint2(fp8_pair_to_bf16(__byte_perm(p,0,0x4140)),
                                   fp8_pair_to_bf16(__byte_perm(p,0,0x4342)));
+#endif
             };
             auto store=[](BF* dest,uint2 a,uint2 b) {
                 *reinterpret_cast<uint4*>(dest)=make_uint4(a.x,a.y,b.x,b.y);
@@ -386,6 +400,63 @@ __global__ void partial_attention(abi::TapeView t, U layer, const BF* q,
         }
     }
 }
+
+__global__ void grouped_attention(abi::TapeView t, U layer, const BF* q,
+    U qlen, U start, U ctx, U split, float* work, BF* out) {
+    U lane=U{threadIdx.x}%32;
+    bool aligned=((t.keys|t.values)&3)==0;
+    for (U task=U{blockIdx.x}*4+U{threadIdx.x}/32; task<qlen*4*split; task+=U{gridDim.x}*4) {
+        U part=task%split, group=(task/split)%4, qi=task/(split*4);
+        U begin=ctx*part/split, end=min(ctx*(part+1)/split,start+qi+1);
+        float query[4][8], acc[4][8]={}, m[4], l[4]={};
+        #pragma unroll
+        for (int h=0;h<4;++h) {
+            m[h]=-CUDART_INF_F;
+            #pragma unroll
+            for (int j=0;j<8;++j)
+                query[h][j]=__bfloat162float(q[(qi*16+group*4+h)*256+lane*4+(j/4)*128+j%4]);
+        }
+        for (U pos=begin;pos<end;++pos) {
+            U s=scale_index(t,layer,group,pos), off=s*256+lane*4;
+            float ks=__half2float(reinterpret_cast<const __half*>(t.key_scales)[s]);
+            float vs=__half2float(reinterpret_cast<const __half*>(t.value_scales)[s]);
+            const auto* kb=reinterpret_cast<const unsigned char*>(t.keys)+off;
+            const auto* vb=reinterpret_cast<const unsigned char*>(t.values)+off;
+            float key[8],value[8];
+            unpack_fp8x4(load_fp8x4(kb,aligned),key);
+            unpack_fp8x4(load_fp8x4(kb+128,aligned),key+4);
+            unpack_fp8x4(load_fp8x4(vb,aligned),value);
+            unpack_fp8x4(load_fp8x4(vb+128,aligned),value+4);
+            float dot[4]={};
+            #pragma unroll
+            for (int h=0;h<4;++h) {
+                #pragma unroll
+                for (int j=0;j<8;++j) dot[h]=fmaf(query[h][j],key[j],dot[h]);
+            }
+            #pragma unroll
+            for (unsigned delta=16;delta;delta/=2) {
+                #pragma unroll
+                for (int h=0;h<4;++h) dot[h]+=__shfl_down_sync(0xffffffff,dot[h],delta);
+            }
+            #pragma unroll
+            for (int h=0;h<4;++h) {
+                float score=__shfl_sync(0xffffffff,dot[h],0)*(ks*0.0625f);
+                float nm=fmaxf(m[h],score), a=expf(m[h]-nm), b=expf(score-nm);
+                m[h]=nm;
+                l[h]=fmaf(l[h],a,b);
+                #pragma unroll
+                for (int j=0;j<8;++j) acc[h][j]=fmaf(b*vs,value[j],acc[h][j]*a);
+            }
+        }
+        #pragma unroll
+        for (int h=0;h<4;++h) {
+            U base=((qi*16+group*4+h)*split+part)*258;
+            if (!lane) { work[base]=m[h]; work[base+1]=l[h]; }
+            #pragma unroll
+            for (int j=0;j<8;++j) work[base+2+lane*4+(j/4)*128+j%4]=acc[h][j];
+        }
+    }
+}
 __global__ void merge_attention(const float* w, U qlen, U split, __nv_bfloat16* out) {
     for (U row=U{blockIdx.x};row<qlen*16;row+=U{gridDim.x}) {
         U d=U{threadIdx.x}; float m=-CUDART_INF_F,l=0,acc=0;
@@ -430,6 +501,48 @@ std::size_t tape_gqa_workspace_bytes(const abi::DeviceSpec& dev, std::uint32_t q
     }
     return static_cast<std::size_t>(parts*258*sizeof(float));
 }
+host::Status tune_prefill(TapeAttentionWorkspace& w, void* scratch, std::size_t bytes,
+                          const BF* q, BF* out, unsigned rows) {
+    constexpr unsigned capacity=4096;
+    constexpr std::size_t payload=8ull*4*capacity*256, scales=payload/128;
+    if (rows<512 || bytes<2*(payload+scales)) return {};
+    auto* base=static_cast<unsigned char*>(scratch);
+    auto tape=make_tape_view(base,base+payload,base+2*payload,base+2*payload+scales,capacity);
+    auto status=Status::cuda(cudaMemset(base,0,2*(payload+scales)),"attention tuning input");
+    if (!status) return status;
+    struct Timing {
+        cudaEvent_t start{}, stop{};
+        ~Timing() { if(start) cudaEventDestroy(start); if(stop) cudaEventDestroy(stop); }
+    } events;
+    status=Status::cuda(cudaEventCreate(&events.start),"attention timing start");
+    if (!status) return status;
+    status=Status::cuda(cudaEventCreate(&events.stop),"attention timing stop");
+    if (!status) return status;
+    rows=std::min(rows,896u);
+    float times[2]{};
+    for (unsigned wide=0;wide<2;++wide) {
+        for (int trial=0;trial<3;++trial) {
+            if (trial==1) {
+                status=Status::cuda(cudaEventRecord(events.start),"attention timing record");
+                if (!status) return status;
+            }
+            if (wide)
+                tiled_attention<64,32><<<dim3((rows+15)/16,4),256>>>(tape,0,q,out,rows,capacity-rows);
+            else
+                tiled_attention<32,32><<<dim3((rows+7)/8,4),128>>>(tape,0,q,out,rows,capacity-rows);
+            status=Status::cuda(cudaGetLastError(),"attention tuning launch");
+            if (!status) return status;
+        }
+        status=Status::cuda(cudaEventRecord(events.stop),"attention timing end");
+        if (!status) return status;
+        status=Status::cuda(cudaEventSynchronize(events.stop),"attention tuning sync");
+        if (!status) return status;
+        status=Status::cuda(cudaEventElapsedTime(&times[wide],events.start,events.stop),"attention timing");
+        if (!status) return status;
+    }
+    if (times[1]<times[0]) w.wide_from=512;
+    return {};
+}
 host::Status tape_gqa_attention_bf16(const abi::TapeView& t, const abi::DeviceSpec& dev,
     TapeAttentionWorkspace w, std::uint32_t layer, const __nv_bfloat16* q, __nv_bfloat16* out,
     std::uint32_t qlen, std::uint32_t start, std::uint32_t ctx, cudaStream_t stream) {
@@ -438,7 +551,7 @@ host::Status tape_gqa_attention_bf16(const abi::TapeView& t, const abi::DeviceSp
     if (w.bytes<U{qlen}*16*legacy_splits(dev,qlen,ctx)*258*sizeof(float)) return invalid();
     const U active=U{start}+qlen;
     if (qlen>=8) {
-        if (qlen>=2048)
+        if (qlen>=w.wide_from)
             tiled_attention<64,32><<<dim3((qlen+15)/16,4),256,0,stream>>>(t,layer,q,out,qlen,start);
         else
             tiled_attention<32,32><<<dim3((qlen+7)/8,4),128,0,stream>>>(t,layer,q,out,qlen,start);
@@ -457,7 +570,7 @@ host::Status tape_gqa_attention_bf16(const abi::TapeView& t, const abi::DeviceSp
     if (active/split>1024)
         partial_attention<false,true><<<blocks,128,0,stream>>>(t,layer,q,qlen,start,active,split,scratch,out);
     else
-        partial_attention<false,false><<<blocks,128,0,stream>>>(t,layer,q,qlen,start,active,split,scratch,out);
+        grouped_attention<<<std::min<unsigned>(blocks,qlen*split),128,0,stream>>>(t,layer,q,qlen,start,active,split,scratch,out);
     s=Status::cuda(cudaGetLastError(),"tape attention partial"); if (!s.ok()) return s;
     merge_attention<<<qlen*16,256,0,stream>>>(scratch,qlen,split,out);
     return Status::cuda(cudaGetLastError(),"tape attention merge");

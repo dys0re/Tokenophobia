@@ -20,7 +20,14 @@ TP_TAPE_IO_DECL(tape_append_kv_fp32, const float);
 TP_TAPE_IO_DECL(tape_read_kv_bf16, __nv_bfloat16);
 TP_TAPE_IO_DECL(tape_read_kv_fp32, float);
 #undef TP_TAPE_IO_DECL
-struct TapeAttentionWorkspace { void* data; std::size_t bytes; };
+struct TapeAttentionWorkspace {
+    void* data;
+    std::size_t bytes;
+    std::uint32_t wide_from=2048;
+};
+// Startup only. Borrows the projection scratch and zero query buffer.
+host::Status tune_prefill(TapeAttentionWorkspace&, void* scratch, std::size_t bytes,
+                          const __nv_bfloat16* q, __nv_bfloat16* out, std::uint32_t rows);
 // Returns zero for invalid dimensions/device. Maxima must bound subsequent calls;
 // allocation must be float aligned. No launch function allocates or synchronizes.
 std::size_t tape_gqa_workspace_bytes(const abi::DeviceSpec&, std::uint32_t max_q_len,

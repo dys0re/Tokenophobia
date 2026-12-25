@@ -12,7 +12,7 @@ namespace tp::cortex::trunk {
 namespace {
 using B=__nv_bfloat16;
 using host::Status;
-constexpr std::size_t tile_bytes=32u<<20;
+constexpr std::size_t tile_bytes=(12288u*4096*2)+(8u<<20);
 struct Workspace {
     B *hidden, *next, *nx, *projection, *qkv, *z, *a, *b, *gate, *up;
     B *q, *k, *v, *context, *gated;
@@ -124,12 +124,17 @@ void CortexTrunk::initialize(const TrunkWeights& w,int max_seq_len,KVAttention a
         }
         check(cudaGetLastError());
         if (max_seq_len>8) {
+            if (adapter==fp8_tape_attention) {
+                auto status=tape::tune_prefill(attention_context_.workspace,ws.tile,tile_bytes,
+                                               ws.nx,ws.context,max_seq_len);
+                if (!status) throw std::runtime_error(status.message());
+            }
             abi::TargetProfile profile{};
             profile.workspace_bytes=tile_bytes;
             check(cudaMemset(ws.gate,0,std::size_t(max_seq_len)*12288*2));
             check(cudaMemset(ws.gated,0,std::size_t(max_seq_len)*4096*2));
             const auto& layer=w.layers[0];
-            for (int rows=16;;rows*=2) {
+            for (int rows=16;;rows=rows==512 ? 896 : rows==896 ? 1024 : rows*2) {
                 auto& bucket=*buckets_.emplace_back(std::make_unique<PrefillBucket>());
                 bucket.rows=std::min(rows,max_seq_len);
                 auto prepare=[&](ops::Nvfp4PrefillPlan& plan,ops::Nvfp4Weight weight,B* x,B* y) {

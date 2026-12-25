@@ -75,11 +75,18 @@ __global__ void dequant(Nvfp4Weight w,char* out) {
                 }
             } else {
                 auto* dst=out+(i*16+half*8)*sizeof(T);
-                const auto pair=[&](int p) {
-                    const unsigned c=codes>>(8*p);
-                    return bf16_pair(e2m1_to_fp32(c)*scale,e2m1_to_fp32(c>>4)*scale);
+                // PRMT maps four E2M1 magnitudes to twice their value.
+                // Keep the final multiply in FP32 to avoid rounding the scale.
+                const auto quad=[&](unsigned c) {
+                    const unsigned twice=__byte_perm(0x03020100,0x0c080604,c&0x7777);
+                    const auto value=[&](int j) {
+                        float magnitude=float((twice>>(8*j))&255)*0.5f;
+                        return __uint_as_float(__float_as_uint(magnitude) | (((c>>(4*j))&8)<<28))*scale;
+                    };
+                    return make_uint2(bf16_pair(value(0),value(1)),bf16_pair(value(2),value(3)));
                 };
-                const uint4 values=make_uint4(pair(0),pair(1),pair(2),pair(3));
+                const auto low=quad(codes), high=quad(codes>>16);
+                const uint4 values=make_uint4(low.x,low.y,high.x,high.y);
                 if constexpr (OutputAligned) *reinterpret_cast<uint4*>(dst)=values;
                 else memcpy(dst,&values,sizeof(values));
             }

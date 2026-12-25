@@ -391,6 +391,7 @@ int main(int argc,char** argv) {
         std::cout<<"reset {\"ok\":true}"<<std::endl;
 
         const auto turn0=expect_step(server,"persistent turn 0",step_command(prompt,frame),prompt.size(),0);
+        expect_cache(turn0,0,1);
         expect_action(turn0,lexicon);
         require(turn0.at("burst_proposals").uint()>0,"missing real suffix burst proposal");
         require(turn0.at("thought_escape").text=="false","unexpected thought escape");
@@ -404,6 +405,7 @@ int main(int argc,char** argv) {
         // <|vision_end|>Next step.<|im_end|>\n<|im_start|>assistant\n
         const auto delta=image_prompt({248046,198,248045,846,198,248053},{248054,5666,2923,13,248046,198,248045,74455,198});
         const auto turn1=expect_step(server,"persistent turn 1",step_command(delta,frame),delta.size(),turn0.at("tape_pos").uint());
+        expect_cache(turn1,1,0);
         expect_action(turn1,lexicon);
         require(turn1.at("thought_escape").text=="false","unexpected thought escape");
 
@@ -415,7 +417,7 @@ int main(int argc,char** argv) {
             "second visual span must cross the chunk boundary");
         const auto stateless=expect_step(server,"stateless two frames",step_command(two_frames,frame,true),two_frames.size(),0);
         expect_action(stateless,lexicon);
-        expect_cache(stateless,1,1);
+        expect_cache(stateless,2,0);
         require(stateless.at("thought_escape").text=="false","unexpected thought escape");
 
         test_rolling_window(server,frame,prompt,extra,begins.front()-1);

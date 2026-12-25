@@ -245,8 +245,7 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
         auto image_base=logical;
         for (auto& axis:coordinates) axis.resize(prompt.size());
         std::array<bool,EngineRuntime::Impl::max_frames> captured{};
-        // This path passes an empty cursor overlay to preprocess.
-        const bool cache_vision=mode==SessionMode::StatelessWindow;
+        // With no cursor overlay, the visual embedding depends only on the frame bytes.
         auto& cache=r.vision_cache;
         auto cache_key=[&](auto slot) { return r.vision_cache_frames.data()+(slot-cache.begin())*r.frame_bytes; };
         auto cache_embedding=[&](auto slot) {
@@ -275,16 +274,13 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
                     image_base=logical;
                     const auto raw=frames[frame];
                     auto slot=cache.end();
-                    std::uint64_t hash{};
-                    if (cache_vision) {
-                        hash=hash_frame_bytes(raw);
-                        for (auto entry=cache.begin();entry!=cache.end();++entry) {
-                            // Verify the bytes so even a hash collision cannot change inference.
-                            if (entry->valid && entry->hash==hash &&
-                                std::memcmp(cache_key(entry),raw.data(),raw.size())==0) {
-                                slot=entry;
-                                break;
-                            }
+                    const auto hash=hash_frame_bytes(raw);
+                    for (auto entry=cache.begin();entry!=cache.end();++entry) {
+                        // Verify the bytes so even a hash collision cannot change inference.
+                        if (entry->valid && entry->hash==hash &&
+                            std::memcmp(cache_key(entry),raw.data(),raw.size())==0) {
+                            slot=entry;
+                            break;
                         }
                     }
                     const bool hit=slot!=cache.end();
@@ -309,15 +305,13 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
                         check(r.vit.forward(r.patches.p,r.visual_hidden.p,compute));
                         check(r.merger.forward(r.visual_hidden.p,r.visual_embedding.p,visual,positions,
                             out.frame_id,int(image_base),compute));
-                        if (cache_vision) {
-                            ++out.vision_cache_misses;
-                            slot=std::min_element(cache.begin(),cache.end(),
-                                [](const auto& a,const auto& b) { return a.last_used<b.last_used; });
-                            check(cudaMemcpyAsync(cache_embedding(slot),r.visual_embedding.p,
-                                r.visual_embedding.storage.size(),cudaMemcpyDeviceToDevice,compute));
-                            std::memcpy(cache_key(slot),raw.data(),raw.size());
-                            *slot={hash,++r.vision_cache_clock,true};
-                        }
+                        ++out.vision_cache_misses;
+                        slot=std::min_element(cache.begin(),cache.end(),
+                            [](const auto& a,const auto& b) { return a.last_used<b.last_used; });
+                        check(cudaMemcpyAsync(cache_embedding(slot),r.visual_embedding.p,
+                            r.visual_embedding.storage.size(),cudaMemcpyDeviceToDevice,compute));
+                        std::memcpy(cache_key(slot),raw.data(),raw.size());
+                        *slot={hash,++r.vision_cache_clock,true};
                     }
                     check(cudaEventRecord(events[2].get(),compute));
                 }
@@ -441,12 +435,11 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
                 } else {
                     // Replay only the accepted prefix; speculative tape rows beyond
                     // tape_pos remain unreachable and are overwritten on correction.
-                    for (unsigned i=0;i<verified.accepted_len;++i) {
-                        append(candidates[i]);
-                        forward(candidates[i]);
-                    }
                     auto correction=verified.next_token;
                     if (verified.accepted_len!=0) {
+                        for (unsigned i=0;i<verified.accepted_len;++i) append(candidates[i]);
+                        r.forward_tokens(std::span(candidates,verified.accepted_len),committed);
+                        ++out.decode_weight_sweeps;
                         std::uint32_t legal[16]{};
                         grammar.legal_mask(legal);
                         correction=readout(r.head,legal);

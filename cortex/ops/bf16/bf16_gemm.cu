@@ -64,7 +64,8 @@ Status Bf16GemmPlan::prepare(const abi::DeviceSpec& spec, const abi::TargetProfi
     TP_LT(cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,&align_w_,sizeof(align_w_)));
     TP_LT(cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES,&align_y_,sizeof(align_y_)));
     TP_LT(cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES,&align_y_,sizeof(align_y_)));
-    constexpr int requested=32, max_candidates=16, repetitions=3;
+    constexpr int requested=32, repetitions=3;
+    const int max_candidates=s.m>=512 ? requested : 16;
     cublasLtMatmulHeuristicResult_t results[requested]{};
     int count=0;
     TP_LT(cublasLtMatmulAlgoGetHeuristic(handle_,op_,a_,b_,c_,c_,pref,requested,results,&count));

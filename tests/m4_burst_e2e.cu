@@ -331,6 +331,106 @@ void real(const std::filesystem::path& model,const std::filesystem::path& fixtur
                  <<" fast="<<stats.fast_publishes<<" partial="<<stats.partial_replays<<" abort="<<stats.aborts
                  <<" allocations=0 VRAM_delta_bytes=0 dynamic_audit="<<(tp_m1_audit_begin?"active":"absent")<<" seconds="<<seconds[mode]<<'\n';
     }
+    // Start inside the action so each prefix has a legal alternative at k.
+    const auto& reference=sequence[0];
+    require(reference.size()>=14,"action too short for partial replay fixture");
+    constexpr unsigned offset=6;
+    auto relative_l2=[](const auto& a,const auto& b) {
+        double error=0, norm=0;
+        for(std::size_t i=0;i<a.size();++i) {
+            const double x=float(a[i]), d=x-float(b[i]);
+            error+=d*d;
+            norm+=x*x;
+        }
+        return std::sqrt(error/norm);
+    };
+    std::size_t free_before{},free_after{},total{};
+    check(cudaMemGetInfo(&free_before,&total));
+    allocations=0; guarded=true;
+    if(tp_m1_audit_begin) tp_m1_audit_begin();
+    for(unsigned k=2;k<=7;++k) {
+        Snapshot sequential;
+        for(bool batched:{false,true}) {
+            reset(); consume(prompt);
+            motor::MotorGrammar grammar(lex);
+            std::vector<unsigned> tokens;
+            auto append=[&](unsigned token) { check(grammar.advance(token)); tokens.push_back(token); };
+            for(unsigned i=0;i<offset;++i) {
+                append(reference[i]);
+                consume(std::span(&reference[i],1));
+            }
+            unsigned candidates[8]{}, masks[8*16]{};
+            auto draft_grammar=grammar;
+            for(unsigned i=0;i<=k;++i) {
+                auto* legal=masks+i*16;
+                draft_grammar.legal_mask(legal);
+                candidates[i]=reference[offset+i];
+                if(i==k) {
+                    candidates[i]=abi::kInvalidToken;
+                    for(unsigned j=0;j<512;++j) {
+                        const auto token=lex.local_to_global[j];
+                        if((legal[j/32] & (1u<<(j%32))) && token!=reference[offset+k]) {
+                            candidates[i]=token;
+                            break;
+                        }
+                    }
+                    require(candidates[i]!=abi::kInvalidToken,"missing legal rejection token");
+                }
+                check(draft_grammar.advance(candidates[i]));
+            }
+            const auto draft=std::span(candidates,k+1);
+            check(tx.begin_transaction(nullptr)); check(tx.propose(k+1));
+            check(forward(draft,tx.shadow_frontier()));
+            motor::BurstVerifyResult verified{};
+            check(verifier.verify(head,reinterpret_cast<const B*>(tx.canonical_frontier().last_hidden),
+                output.p,candidates,masks,k+1,k<4?4:8,verified));
+            require(verified.accepted_len==k,"unexpected verified prefix length");
+            check(tx.verify(verified.accepted_len));
+            check(tx.commit_transaction(verified.accepted_len,[&](unsigned n,abi::FrontierView& f,cudaStream_t stream) {
+                if(batched) return forward(draft.first(n),f,stream);
+                for(unsigned i=0;i<n;++i) {
+                    auto status=forward(draft.subspan(i,1),f,stream);
+                    if(!status) return status;
+                }
+                return host::Status{};
+            },nullptr));
+            for(auto token:draft.first(k)) append(token);
+            const auto& frontier=tx.canonical_frontier();
+            require(frontier.tape_pos==prompt.size()+tokens.size(),"partial replay tape_pos mismatch");
+            auto state=snapshot(frontier);
+            if(!batched) sequential=std::move(state);
+            else {
+                const double hidden=relative_l2(sequential.last,state.last);
+                const double gdn=relative_l2(sequential.recurrent,state.recurrent);
+                std::cout<<"partial k="<<k<<" hidden_rel_l2="<<hidden<<" gdn_rel_l2="<<gdn<<'\n';
+                require(hidden<0.03 && gdn<0.004,"partial replay relative L2 exceeds tolerance");
+            }
+            while(!grammar.is_complete() && tokens.size()<128) {
+                unsigned legal[16]{};
+                grammar.legal_mask(legal);
+                check(cudaMemcpy(mask_dev.p,legal,sizeof(legal),cudaMemcpyHostToDevice));
+                check(head.execute(reinterpret_cast<const B*>(tx.canonical_frontier().last_hidden),
+                    1,mask_dev.p,result.p,nullptr,nullptr));
+                const auto token=result.download()[0].token_id;
+                if(tokens.size()==offset+k) {
+                    require(token==reference[offset+k],"partial replay correction mismatch");
+                }
+                append(token); consume(std::span(&token,1));
+            }
+            require(tokens==reference && tx.canonical_frontier().tape_pos==final[0].tape_pos,
+                    "partial replay action or final tape_pos mismatch");
+            motor::DecodedAction action{};
+            check(motor::decode(tokens,lex,action,1,1,unsigned(prompt.size())));
+            require(!std::memcmp(&actions[0].packet,&action.packet,sizeof(abi::ActionPacket)) &&
+                actions[0].slices==action.slices && actions[0].is_thought_escape==action.is_thought_escape,
+                "partial replay payload mismatch");
+        }
+    }
+    m1::sync();
+    const auto dynamic_allocations=tp_m1_audit_end?tp_m1_audit_end():0;
+    guarded=false;
+    check(cudaMemGetInfo(&free_after,&total));
+    require(!allocations && !dynamic_allocations && free_before==free_after,"partial replay allocation or VRAM drift");
     for(unsigned mode=1;mode<4;++mode) {
         require(sequence[0]==sequence[mode],"sequential/burst token sequence mismatch");
         require(!std::memcmp(&actions[0].packet,&actions[mode].packet,sizeof(abi::ActionPacket)) &&
