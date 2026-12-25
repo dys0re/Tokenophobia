@@ -1,20 +1,27 @@
-# Build artifacts
+# Build & CMake / Ninja / CTest artifacts
 build/
 build-*/
 out/
 CMakeFiles/
 CMakeCache.txt
+CMakeUserPresets.json
+Testing/
+.ninja_deps
+.ninja_log
+compile_commands.json
 *.o
 *.a
 *.so
 *.cubin
 *.ptx
 *.fatbin
-compile_commands.json
 
-# Large binary weights, fixtures & runtime dumps
+# Large binary weights, packed runtime bundles & test fixtures
 *.tpweights
 *.tpfixture
+*.tplexicon
+*.tpmemory
+*.tpbundle
 *.safetensors
 *.pt
 *.pth
@@ -23,6 +30,22 @@ compile_commands.json
 *.npz
 fixtures/
 artifacts/
+
+# Profiling, benchmark outputs, recordings & temporary patches
+*.nsys-rep
+*.ncu-rep
+*.qdrep
+*.sqlite
+*.log
+*.mp4
+*.webm
+*.patch
+*.orig
+*.rej
+*.bak
+videos*/
+eval_results/
+*_results.json
 
 # Python
 __pycache__/
