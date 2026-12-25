@@ -301,10 +301,15 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
                         check(cudaMemcpyAsync(r.visual_embedding.p,cache_embedding(slot),
                             r.visual_embedding.storage.size(),cudaMemcpyDeviceToDevice,compute));
                     } else {
-                        abi::VisualTokenPlan visual{}; abi::PositionPlan positions{};
-                        check(r.vit.forward(r.patches.p,r.visual_hidden.p,compute));
-                        check(r.merger.forward(r.visual_hidden.p,r.visual_embedding.p,visual,positions,
-                            out.frame_id,int(image_base),compute));
+                        constexpr auto bucket=clock::GraphBucket::Vision880;
+                        if (r.graphs.is_captured(bucket)) {
+                            check(r.graphs.launch(bucket,{},compute));
+                        } else {
+                            abi::VisualTokenPlan visual{}; abi::PositionPlan positions{};
+                            check(r.vit.forward(r.patches.p,r.visual_hidden.p,compute));
+                            check(r.merger.forward(r.visual_hidden.p,r.visual_embedding.p,visual,positions,
+                                out.frame_id,int(image_base),compute));
+                        }
                         ++out.vision_cache_misses;
                         slot=std::min_element(cache.begin(),cache.end(),
                             [](const auto& a,const auto& b) { return a.last_used<b.last_used; });

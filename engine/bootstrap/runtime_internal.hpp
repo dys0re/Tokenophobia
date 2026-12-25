@@ -10,6 +10,7 @@
 #include "motor/codec/action_codec.hpp"
 #include "motor/burst/suffix_burst.hpp"
 #include "clock/schedule/pipeline_scheduler.hpp"
+#include "clock/graph/graph_pool.hpp"
 #include "clock/transaction/shadow_tx.hpp"
 #include "cortex/gdn/gdn_telemetry.hpp"
 #include "clock/receipt/receipt_manager.hpp"
@@ -93,6 +94,7 @@ struct EngineRuntime::Impl {
     abi::TapeView tape{};
     std::vector<std::int32_t> host_positions;
     std::vector<unsigned char> recorded_frame;
+    clock::GraphPool graphs;
     void reset_window();
     void forward_token(abi::TokenId);
     void forward_tokens(std::span<const abi::TokenId>, abi::FrontierView&);

@@ -188,6 +188,102 @@ void test_anchor_storage() {
     check(tx.initialize_anchor(anchor));
 }
 
+void test_decode_graphs(const std::filesystem::path& model) {
+    using B=__nv_bfloat16;
+    using Bucket=clock::GraphBucket;
+    constexpr unsigned capacity=32768;
+    cortex::trunk::CheckpointLoader checkpoint;
+    checkpoint.load(model);
+    cortex::trunk::CortexTrunk trunk;
+    trunk.initialize(checkpoint.weights(),1,cortex::trunk::fp8_tape_attention);
+    detail::Buffer<unsigned char> keys,values,state[2];
+    detail::Buffer<__half> key_scales,value_scales;
+    detail::Buffer<B> output;
+    detail::Buffer<abi::TokenId> ids;
+    detail::Buffer<std::int32_t> positions;
+    keys.allocate(std::size_t(capacity)*8192);
+    values.allocate(keys.storage.size());
+    key_scales.allocate(std::size_t(capacity)*32);
+    value_scales.allocate(key_scales.storage.size()/sizeof(__half));
+    output.allocate(4096);
+    ids.allocate(1);
+    positions.allocate(1);
+    const auto tape=cortex::tape::make_tape_view(keys.p,values.p,key_scales.p,value_scales.p,capacity);
+    check(cudaMemset(keys.p,0x26,keys.storage.size()));
+    check(cudaMemset(values.p,0x28,values.storage.size()));
+    check(cudaMemset(key_scales.p,0x30,key_scales.storage.size()));
+    check(cudaMemset(value_scales.p,0x30,value_scales.storage.size()));
+    clock::FrontierBankGeometry geometry;
+    std::array<abi::FrontierView,2> banks{};
+    for (unsigned i=0;i<banks.size();++i) {
+        auto& f=banks[i];
+        state[i].allocate(geometry.recurrent_bytes+geometry.conv_bytes+geometry.last_hidden_bytes);
+        f.recurrent=detail::addr(state[i].p);
+        f.convolution=f.recurrent+geometry.recurrent_bytes;
+        f.last_hidden=f.convolution+geometry.conv_bytes;
+        f.recurrent_bank=f.conv_bank=i;
+    }
+    host::CudaStream stream;
+    check(stream.create());
+    const auto s=stream.get();
+    clock::GraphPool graphs;
+    check(graphs.initialize());
+    check(cudaStreamSynchronize(nullptr));
+    check(trunk.prepare_forward_stream(s));
+    constexpr std::array buckets{Bucket::Decode1,Bucket::Decode1Bank1};
+    for (unsigned i=0;i<buckets.size();++i) {
+        check(graphs.capture_bucket(buckets[i],s,[&](auto st,auto* control) {
+            return trunk.forward_decode1_indirect(control,tape,banks[i],output.p,st);
+        },clock::GraphPool::ControlInputs::Decode1));
+    }
+    check(graphs.seal());
+    check(cudaStreamSynchronize(s));
+
+    AllocationAudit audit;
+    std::array<std::uint16_t,4096> expected{}, actual{}, last{};
+    constexpr std::array cursors{16u,8192u,0u,27999u,capacity-1};
+    for (const auto cursor:cursors) {
+        for (unsigned i=0;i<buckets.size();++i) {
+            const abi::TokenId token=1024+i+cursor%100;
+            const int delta=cursor==0 ? 0 : -7;
+            const int position=int(cursor)+delta;
+            const auto coords=detail::addr(positions.p);
+            auto eager=banks[i];
+            eager.tape_pos=cursor;
+            ids.upload(&token,1);
+            positions.upload(&position,1);
+            check(cudaStreamSynchronize(nullptr));
+            check(cudaMemsetAsync(state[i].p,0,state[i].storage.size(),s));
+            check(trunk.forward(ids.p,nullptr,1,{coords,coords,coords,1,0},tape,eager,output.p,s));
+            check(cudaMemcpyAsync(expected.data(),output.p,sizeof(expected),cudaMemcpyDeviceToHost,s));
+            check(cudaStreamSynchronize(s));
+
+            // Poison the sibling bank so reading from it or publishing to it fails.
+            constexpr auto poison=0x3c;
+            check(cudaMemsetAsync(reinterpret_cast<void*>(banks[1-i].last_hidden),poison,sizeof(last),s));
+            check(cudaMemsetAsync(state[i].p,0,state[i].storage.size(),s));
+            abi::DeviceStepControlBlock control{};
+            control.tape_pos=cursor;
+            control.reserved[0]=token;
+            control.reserved[1]=static_cast<std::uint64_t>(delta);
+            check(graphs.launch(buckets[i],control,s));
+            check(cudaMemcpyAsync(actual.data(),output.p,sizeof(actual),cudaMemcpyDeviceToHost,s));
+            check(cudaMemcpyAsync(last.data(),reinterpret_cast<void*>(banks[i].last_hidden),
+                                  sizeof(last),cudaMemcpyDeviceToHost,s));
+            check(cudaStreamSynchronize(s));
+            require(actual==expected && last==expected,"indirect decode hidden differs from eager");
+            check(cudaMemcpy(last.data(),reinterpret_cast<void*>(banks[1-i].last_hidden),
+                             sizeof(last),cudaMemcpyDeviceToHost));
+            require(std::all_of(last.begin(),last.end(),[](auto value) { return value==0x3c3c; }),
+                    "indirect decode wrote to the sibling bank");
+        }
+    }
+    require(graphs.capture_count()==2 && graphs.launch_count(Bucket::Decode1)==cursors.size() &&
+            graphs.launch_count(Bucket::Decode1Bank1)==cursors.size(),"decode graph reuse count");
+    audit.finish("Decode1 graph parity");
+    std::cout<<"Decode1 bit-exact at tape positions 0, 16, 8192, 27999 and 32767 on both banks\n";
+}
+
 void print_gdn(const char* label, const StepTelemetry& step) {
     std::cout << label << " state_l2=" << step.gdn_state_l2 << " state_rms=" << step.gdn_state_rms
         << " delta_l2=" << step.gdn_delta_l2 << " rel_delta=" << step.gdn_rel_delta
@@ -243,6 +339,7 @@ void test_session(const std::filesystem::path& model, const std::filesystem::pat
         require(!session.rollback_anchor(epoch, tape) && !session.commit_shadow(tx, epoch, tape),
             "accepted a missing anchor or shadow");
         check(shadow(first));
+        require(runtime.decode_graph_launch_count()>0,"Session did not launch a Decode1 graph");
         check_gdn(first);
         require(first.vision_cache_hits == 0 && first.vision_cache_misses == 1 &&
             std::isfinite(first.capture_preprocess_ms) && first.capture_preprocess_ms > 0 &&
@@ -464,6 +561,7 @@ int main(int argc, char** argv) {
         audit_positive_control();
         test_gpu_primitives();
         test_anchor_storage();
+        test_decode_graphs(model);
         test_session(model, fixtures, frame, prompt);
         test_ipc(argv[1], model, fixtures, frame, prompt);
         std::cout << "PASS: GPU telemetry, transactional state, anchor replay, attenuation, and audited IPC\n";

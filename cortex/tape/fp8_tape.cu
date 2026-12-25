@@ -42,8 +42,7 @@ __device__ U scale_index(abi::TapeView t, U layer, U head, U pos) {
     return (layer*U{4}+head)*U{t.capacity}+pos;
 }
 template<class T, bool Write>
-__global__ void io_kernel(abi::TapeView t, U layer, U start, U count, T* k, T* v) {
-    __shared__ float reduction[256];
+__device__ void io_rows(abi::TapeView t, U layer, U start, U count, T* k, T* v, float* reduction) {
     for (U row=U{blockIdx.x}; row<count*U{4}; row+=U{gridDim.x}) {
         U d=U{threadIdx.x}, head=row%U{4}, pos=start+row/U{4};
         U s=scale_index(t,layer,head,pos), off=s*U{256}+d, in=row*U{256}+d;
@@ -67,6 +66,17 @@ __global__ void io_kernel(abi::TapeView t, U layer, U start, U count, T* k, T* v
         }
     }
 }
+template<class T, bool Write>
+__global__ void io_kernel(abi::TapeView t, U layer, U start, U count, T* k, T* v) {
+    __shared__ float reduction[256];
+    io_rows<T,Write>(t,layer,start,count,k,v,reduction);
+}
+__global__ void io_write_indirect(abi::TapeView t, U layer, const __nv_bfloat16* k,
+    const __nv_bfloat16* v, const abi::DeviceStepControlBlock* control) {
+    __shared__ float reduction[256];
+    const auto pos=control->tape_pos;
+    if (pos<t.capacity) io_rows<const __nv_bfloat16,true>(t,layer,pos,1,k,v,reduction);
+}
 Status range(const abi::TapeView& t, unsigned layer, unsigned start, unsigned count) {
     auto s=validate_tape_view(t); if (!s.ok()) return s;
     return layer>=8 || U{start}+U{count}>U{t.capacity} ? invalid() : Status{};
@@ -82,9 +92,16 @@ Status launch_io(const abi::TapeView& t, unsigned layer, unsigned start, unsigne
 U legacy_splits(const abi::DeviceSpec& dev, U q, U ctx) {
     return std::min((ctx+255)/256, std::max(U{1},(U{dev.sm_count}*8+q*16-1)/(q*16)));
 }
-U decode_splits(const abi::DeviceSpec& dev,U q,U ctx) {
+__host__ __device__ U decode_splits_for_context(U ctx,U max_splits) {
     if (ctx<=128) return 1;
-    return std::min((ctx+63)/64,std::max(U{1},(U{dev.sm_count}*24+q*4-1)/(q*4)));
+    const U context_splits=(ctx+63)/64;
+    return context_splits<max_splits ? context_splits : max_splits;
+}
+U decode_split_limit(const abi::DeviceSpec& dev,U q) {
+    return std::max(U{1},(U{dev.sm_count}*24+q*4-1)/(q*4));
+}
+U decode_splits(const abi::DeviceSpec& dev,U q,U ctx) {
+    return decode_splits_for_context(ctx,decode_split_limit(dev,q));
 }
 using BF = __nv_bfloat16;
 constexpr int kStride=264;
@@ -343,130 +360,172 @@ __device__ void unpack_fp8x4(std::uint32_t packed,float* dest) {
     }
 }
 template<bool Single, bool Compensated>
-__global__ void partial_attention(abi::TapeView t, U layer, const BF* q,
-    U qlen, U start, U ctx, U split, float* work, BF* out) {
-    U lane=U{threadIdx.x}%32;
-    bool aligned=((t.keys|t.values)&3)==0;
-    for (U task=U{blockIdx.x}*4+U{threadIdx.x}/32; task<qlen*16*split; task+=U{gridDim.x}*4) {
-        U part=task%split, head=(task/split)%16, qi=task/(split*16);
-        U begin=ctx*part/split, end=min(ctx*(part+1)/split,start+qi+1);
-        float query[8], acc[8]={}, correction[8]={}, m=-CUDART_INF_F, l=0, lc=0;
+__device__ void partial_warp(abi::TapeView t,U layer,const BF* q,U qi,U head,U part,
+    U begin,U end,U split,float* work,BF* out) {
+    const U lane=U{threadIdx.x}%32;
+    const bool aligned=((t.keys|t.values)&3)==0;
+    float query[8], acc[8]={}, correction[8]={}, m=-CUDART_INF_F, l=0, lc=0;
+    #pragma unroll
+    for (int j=0;j<8;++j)
+        query[j]=__bfloat162float(q[(qi*16+head)*256+lane*4+(j/4)*128+j%4]);
+    for (U pos=begin;pos<end;++pos) {
+        U s=scale_index(t,layer,head/4,pos), off=s*256+lane*4;
+        float ks=__half2float(reinterpret_cast<const __half*>(t.key_scales)[s]);
+        float vs=__half2float(reinterpret_cast<const __half*>(t.value_scales)[s]);
+        const auto* kb=reinterpret_cast<const unsigned char*>(t.keys)+off;
+        const auto* vb=reinterpret_cast<const unsigned char*>(t.values)+off;
+        float key[8],value[8],dot=0;
+        unpack_fp8x4(load_fp8x4(kb,aligned),key);
+        unpack_fp8x4(load_fp8x4(kb+128,aligned),key+4);
+        unpack_fp8x4(load_fp8x4(vb,aligned),value);
+        unpack_fp8x4(load_fp8x4(vb+128,aligned),value+4);
+        #pragma unroll
+        for (int j=0;j<8;++j) dot=fmaf(query[j],key[j],dot);
+        for (unsigned delta=16;delta;delta/=2) dot+=__shfl_down_sync(0xffffffff,dot,delta);
+        dot=__shfl_sync(0xffffffff,dot,0)*(ks*0.0625f);
+        float nm=fmaxf(m,dot), a=expf(m-nm), b=expf(dot-nm);
+        m=nm;
+        if constexpr (Compensated) {
+            float old=__fmul_rn(l,a), term=__fsub_rn(b,__fmul_rn(lc,a));
+            l=__fadd_rn(old,term); lc=__fsub_rn(__fsub_rn(l,old),term);
+            #pragma unroll
+            for (int j=0;j<8;++j) {
+                old=__fmul_rn(acc[j],a);
+                term=__fsub_rn(__fmul_rn(b*vs,value[j]),__fmul_rn(correction[j],a));
+                acc[j]=__fadd_rn(old,term);
+                correction[j]=__fsub_rn(__fsub_rn(acc[j],old),term);
+            }
+        } else {
+            l=fmaf(l,a,b);
+            #pragma unroll
+            for (int j=0;j<8;++j) acc[j]=fmaf(b*vs,value[j],acc[j]*a);
+        }
+    }
+    U base=((qi*16+head)*split+part)*258;
+    if constexpr (Single) {
+        float inv=1.f/l;
         #pragma unroll
         for (int j=0;j<8;++j)
-            query[j]=__bfloat162float(q[(qi*16+head)*256+lane*4+(j/4)*128+j%4]);
-        for (U pos=begin;pos<end;++pos) {
-            U s=scale_index(t,layer,head/4,pos), off=s*256+lane*4;
-            float ks=__half2float(reinterpret_cast<const __half*>(t.key_scales)[s]);
-            float vs=__half2float(reinterpret_cast<const __half*>(t.value_scales)[s]);
-            const auto* kb=reinterpret_cast<const unsigned char*>(t.keys)+off;
-            const auto* vb=reinterpret_cast<const unsigned char*>(t.values)+off;
-            float key[8],value[8],dot=0;
-            unpack_fp8x4(load_fp8x4(kb,aligned),key);
-            unpack_fp8x4(load_fp8x4(kb+128,aligned),key+4);
-            unpack_fp8x4(load_fp8x4(vb,aligned),value);
-            unpack_fp8x4(load_fp8x4(vb+128,aligned),value+4);
-            #pragma unroll
-            for (int j=0;j<8;++j) dot=fmaf(query[j],key[j],dot);
-            for (unsigned delta=16;delta;delta/=2) dot+=__shfl_down_sync(0xffffffff,dot,delta);
-            dot=__shfl_sync(0xffffffff,dot,0)*(ks*0.0625f);
-            float nm=fmaxf(m,dot), a=expf(m-nm), b=expf(dot-nm);
-            m=nm;
-            if constexpr (Compensated) {
-                float old=__fmul_rn(l,a), term=__fsub_rn(b,__fmul_rn(lc,a));
-                l=__fadd_rn(old,term); lc=__fsub_rn(__fsub_rn(l,old),term);
-                #pragma unroll
-                for (int j=0;j<8;++j) {
-                    old=__fmul_rn(acc[j],a);
-                    term=__fsub_rn(__fmul_rn(b*vs,value[j]),__fmul_rn(correction[j],a));
-                    acc[j]=__fadd_rn(old,term);
-                    correction[j]=__fsub_rn(__fsub_rn(acc[j],old),term);
-                }
-            } else {
-                l=fmaf(l,a,b);
-                #pragma unroll
-                for (int j=0;j<8;++j) acc[j]=fmaf(b*vs,value[j],acc[j]*a);
-            }
-        }
-        U base=task*258;
-        if constexpr (Single) {
-            float inv=1.f/l;
-            #pragma unroll
-            for (int j=0;j<8;++j)
-                out[task*256+lane*4+(j/4)*128+j%4]=__float2bfloat16_rn(acc[j]*inv);
-        } else {
-            if (!lane) { work[base]=m; work[base+1]=l; }
-            #pragma unroll
-            for (int j=0;j<8;++j) work[base+2+lane*4+(j/4)*128+j%4]=acc[j];
-        }
+            out[(qi*16+head)*256+lane*4+(j/4)*128+j%4]=__float2bfloat16_rn(acc[j]*inv);
+    } else {
+        if (!lane) { work[base]=m; work[base+1]=l; }
+        #pragma unroll
+        for (int j=0;j<8;++j) work[base+2+lane*4+(j/4)*128+j%4]=acc[j];
+    }
+}
+template<bool Single, bool Compensated>
+__global__ void partial_attention(abi::TapeView t,U layer,const BF* q,
+    U qlen,U start,U ctx,U split,float* work,BF* out) {
+    for (U task=U{blockIdx.x}*4+U{threadIdx.x}/32;task<qlen*16*split;task+=U{gridDim.x}*4) {
+        const U part=task%split, head=(task/split)%16, qi=task/(split*16);
+        partial_warp<Single,Compensated>(t,layer,q,qi,head,part,ctx*part/split,
+            min(ctx*(part+1)/split,start+qi+1),split,work,out);
     }
 }
 
-__global__ void grouped_attention(abi::TapeView t, U layer, const BF* q,
-    U qlen, U start, U ctx, U split, float* work, BF* out) {
-    U lane=U{threadIdx.x}%32;
-    bool aligned=((t.keys|t.values)&3)==0;
-    for (U task=U{blockIdx.x}*4+U{threadIdx.x}/32; task<qlen*4*split; task+=U{gridDim.x}*4) {
-        U part=task%split, group=(task/split)%4, qi=task/(split*4);
-        U begin=ctx*part/split, end=min(ctx*(part+1)/split,start+qi+1);
-        float query[4][8], acc[4][8]={}, m[4], l[4]={};
+__device__ void grouped_warp(abi::TapeView t,U layer,const BF* q,U qi,U group,U part,
+    U begin,U end,U split,float* work) {
+    const U lane=U{threadIdx.x}%32;
+    const bool aligned=((t.keys|t.values)&3)==0;
+    float query[4][8], acc[4][8]={}, m[4], l[4]={};
+    #pragma unroll
+    for (int h=0;h<4;++h) {
+        m[h]=-CUDART_INF_F;
+        #pragma unroll
+        for (int j=0;j<8;++j)
+            query[h][j]=__bfloat162float(q[(qi*16+group*4+h)*256+lane*4+(j/4)*128+j%4]);
+    }
+    for (U pos=begin;pos<end;++pos) {
+        U s=scale_index(t,layer,group,pos), off=s*256+lane*4;
+        float ks=__half2float(reinterpret_cast<const __half*>(t.key_scales)[s]);
+        float vs=__half2float(reinterpret_cast<const __half*>(t.value_scales)[s]);
+        const auto* kb=reinterpret_cast<const unsigned char*>(t.keys)+off;
+        const auto* vb=reinterpret_cast<const unsigned char*>(t.values)+off;
+        float key[8],value[8];
+        unpack_fp8x4(load_fp8x4(kb,aligned),key);
+        unpack_fp8x4(load_fp8x4(kb+128,aligned),key+4);
+        unpack_fp8x4(load_fp8x4(vb,aligned),value);
+        unpack_fp8x4(load_fp8x4(vb+128,aligned),value+4);
+        float dot[4]={};
         #pragma unroll
         for (int h=0;h<4;++h) {
-            m[h]=-CUDART_INF_F;
             #pragma unroll
-            for (int j=0;j<8;++j)
-                query[h][j]=__bfloat162float(q[(qi*16+group*4+h)*256+lane*4+(j/4)*128+j%4]);
+            for (int j=0;j<8;++j) dot[h]=fmaf(query[h][j],key[j],dot[h]);
         }
-        for (U pos=begin;pos<end;++pos) {
-            U s=scale_index(t,layer,group,pos), off=s*256+lane*4;
-            float ks=__half2float(reinterpret_cast<const __half*>(t.key_scales)[s]);
-            float vs=__half2float(reinterpret_cast<const __half*>(t.value_scales)[s]);
-            const auto* kb=reinterpret_cast<const unsigned char*>(t.keys)+off;
-            const auto* vb=reinterpret_cast<const unsigned char*>(t.values)+off;
-            float key[8],value[8];
-            unpack_fp8x4(load_fp8x4(kb,aligned),key);
-            unpack_fp8x4(load_fp8x4(kb+128,aligned),key+4);
-            unpack_fp8x4(load_fp8x4(vb,aligned),value);
-            unpack_fp8x4(load_fp8x4(vb+128,aligned),value+4);
-            float dot[4]={};
+        #pragma unroll
+        for (unsigned delta=16;delta;delta/=2) {
             #pragma unroll
-            for (int h=0;h<4;++h) {
-                #pragma unroll
-                for (int j=0;j<8;++j) dot[h]=fmaf(query[h][j],key[j],dot[h]);
-            }
-            #pragma unroll
-            for (unsigned delta=16;delta;delta/=2) {
-                #pragma unroll
-                for (int h=0;h<4;++h) dot[h]+=__shfl_down_sync(0xffffffff,dot[h],delta);
-            }
-            #pragma unroll
-            for (int h=0;h<4;++h) {
-                float score=__shfl_sync(0xffffffff,dot[h],0)*(ks*0.0625f);
-                float nm=fmaxf(m[h],score), a=expf(m[h]-nm), b=expf(score-nm);
-                m[h]=nm;
-                l[h]=fmaf(l[h],a,b);
-                #pragma unroll
-                for (int j=0;j<8;++j) acc[h][j]=fmaf(b*vs,value[j],acc[h][j]*a);
-            }
+            for (int h=0;h<4;++h) dot[h]+=__shfl_down_sync(0xffffffff,dot[h],delta);
         }
         #pragma unroll
         for (int h=0;h<4;++h) {
-            U base=((qi*16+group*4+h)*split+part)*258;
-            if (!lane) { work[base]=m[h]; work[base+1]=l[h]; }
+            float score=__shfl_sync(0xffffffff,dot[h],0)*(ks*0.0625f);
+            float nm=fmaxf(m[h],score), a=expf(m[h]-nm), b=expf(score-nm);
+            m[h]=nm;
+            l[h]=fmaf(l[h],a,b);
             #pragma unroll
-            for (int j=0;j<8;++j) work[base+2+lane*4+(j/4)*128+j%4]=acc[h][j];
+            for (int j=0;j<8;++j) acc[h][j]=fmaf(b*vs,value[j],acc[h][j]*a);
         }
+    }
+    #pragma unroll
+    for (int h=0;h<4;++h) {
+        U base=((qi*16+group*4+h)*split+part)*258;
+        if (!lane) { work[base]=m[h]; work[base+1]=l[h]; }
+        #pragma unroll
+        for (int j=0;j<8;++j) work[base+2+lane*4+(j/4)*128+j%4]=acc[h][j];
     }
 }
-__global__ void merge_attention(const float* w, U qlen, U split, __nv_bfloat16* out) {
-    for (U row=U{blockIdx.x};row<qlen*16;row+=U{gridDim.x}) {
-        U d=U{threadIdx.x}; float m=-CUDART_INF_F,l=0,acc=0;
-        for (U p=0;p<split;++p) {
-            U base=(row*split+p)*258; float pl=w[base+1]; if (pl==0) continue;
-            float pm=w[base],nm=fmaxf(m,pm),a=expf(m-nm),b=expf(pm-nm);
-            acc=acc*a+w[base+2+d]*b; l=l*a+pl*b; m=nm;
-        }
-        out[row*256+d]=__float2bfloat16_rn(l > 0 ? acc/l : 0.0f);
+__global__ void grouped_attention(abi::TapeView t,U layer,const BF* q,
+    U qlen,U start,U ctx,U split,float* work) {
+    for (U task=U{blockIdx.x}*4+U{threadIdx.x}/32;task<qlen*4*split;task+=U{gridDim.x}*4) {
+        const U part=task%split, group=(task/split)%4, qi=task/(split*4);
+        grouped_warp(t,layer,q,qi,group,part,ctx*part/split,min(ctx*(part+1)/split,start+qi+1),split,work);
     }
+}
+template<bool CanCompensate>
+__global__ void grouped_attention_indirect(abi::TapeView t,U layer,const BF* q,U max_splits,
+    float* work,BF* out,const abi::DeviceStepControlBlock* control) {
+    const unsigned pos=control->tape_pos, task=blockIdx.x*4+threadIdx.x/32;
+    if (pos>=t.capacity) return;
+    const unsigned ctx=pos+1, split=unsigned(decode_splits_for_context(ctx,max_splits));
+    if (split==1) {
+        // The eager single-split path uses one warp per query head.
+        for (unsigned head=task;head<16;head+=gridDim.x*4)
+            partial_warp<true,false>(t,layer,q,0,head,0,0,ctx,1,work,out);
+        return;
+    }
+    // Keep the eager warp order: adjacent warps read adjacent splits of one KV head.
+    if (task>=4*split) return;
+    const unsigned part=task%split, group=task/split;
+    const unsigned begin=ctx*part/split, end=ctx*(part+1)/split;
+    if constexpr (CanCompensate) {
+        if (ctx/split>1024) {
+            for (unsigned head=group;head<16;head+=4)
+                partial_warp<false,true>(t,layer,q,0,head,part,begin,end,split,work,out);
+            return;
+        }
+    }
+    grouped_warp(t,layer,q,0,group,part,begin,end,split,work);
+}
+__device__ void merge_row(const float* w,U row,U split,BF* out) {
+    U d=U{threadIdx.x}; float m=-CUDART_INF_F,l=0,acc=0;
+    for (U p=0;p<split;++p) {
+        U base=(row*split+p)*258; float pl=w[base+1]; if (pl==0) continue;
+        float pm=w[base],nm=fmaxf(m,pm),a=expf(m-nm),b=expf(pm-nm);
+        acc=acc*a+w[base+2+d]*b; l=l*a+pl*b; m=nm;
+    }
+    out[row*256+d]=__float2bfloat16_rn(l > 0 ? acc/l : 0.0f);
+}
+__global__ void merge_attention(const float* w,U qlen,U split,BF* out) {
+    for (U row=U{blockIdx.x};row<qlen*16;row+=U{gridDim.x})
+        merge_row(w,row,split,out);
+}
+__global__ void merge_attention_indirect(const float* w,U max_splits,U capacity,BF* out,
+    const abi::DeviceStepControlBlock* control) {
+    const U pos=control->tape_pos;
+    if (pos>=capacity) return;
+    const U split=decode_splits_for_context(pos+1,max_splits);
+    if (split>1) merge_row(w,blockIdx.x,split,out);
 }
 }
 abi::TapeView make_tape_view(void* k, void* v, void* ks, void* vs, std::uint32_t cap) {
@@ -570,9 +629,29 @@ host::Status tape_gqa_attention_bf16(const abi::TapeView& t, const abi::DeviceSp
     if (active/split>1024)
         partial_attention<false,true><<<blocks,128,0,stream>>>(t,layer,q,qlen,start,active,split,scratch,out);
     else
-        grouped_attention<<<std::min<unsigned>(blocks,qlen*split),128,0,stream>>>(t,layer,q,qlen,start,active,split,scratch,out);
+        grouped_attention<<<std::min<unsigned>(blocks,qlen*split),128,0,stream>>>(t,layer,q,qlen,start,active,split,scratch);
     s=Status::cuda(cudaGetLastError(),"tape attention partial"); if (!s.ok()) return s;
     merge_attention<<<qlen*16,256,0,stream>>>(scratch,qlen,split,out);
     return Status::cuda(cudaGetLastError(),"tape attention merge");
+}
+host::Status tape_gqa_decode1_indirect_bf16(const abi::TapeView& t,const abi::DeviceSpec& dev,
+    const TapeAttentionWorkspace& w,unsigned layer,const BF* q,const BF* k,const BF* v,
+    BF* out,const abi::DeviceStepControlBlock* control,cudaStream_t stream) {
+    auto s=range(t,layer,0,1); if (!s) return s;
+    constexpr U split_bytes=16*258*sizeof(float);
+    if (!q || !k || !v || !out || !control || dev.sm_arch<80 || !dev.sm_count ||
+        !w.data || reinterpret_cast<U>(w.data)%alignof(float) ||
+        w.bytes<legacy_splits(dev,1,t.capacity)*split_bytes) return invalid();
+    const U max_splits=std::min(decode_splits(dev,1,t.capacity),w.bytes/split_bytes);
+    auto* scratch=static_cast<float*>(w.data);
+    io_write_indirect<<<4,256,0,stream>>>(t,layer,k,v,control);
+    s=Status::cuda(cudaGetLastError(),"indirect tape append"); if (!s) return s;
+    if (max_splits>1 && t.capacity/max_splits>1024)
+        grouped_attention_indirect<true><<<unsigned(max_splits),128,0,stream>>>(t,layer,q,max_splits,scratch,out,control);
+    else
+        grouped_attention_indirect<false><<<unsigned(max_splits),128,0,stream>>>(t,layer,q,max_splits,scratch,out,control);
+    s=Status::cuda(cudaGetLastError(),"indirect tape partial"); if (!s) return s;
+    merge_attention_indirect<<<16,256,0,stream>>>(scratch,max_splits,t.capacity,out,control);
+    return Status::cuda(cudaGetLastError(),"indirect tape merge");
 }
 }

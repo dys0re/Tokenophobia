@@ -13,7 +13,12 @@ namespace {
 using B=__nv_bfloat16;
 using host::Status;
 constexpr std::size_t tile_bytes=(12288u*4096*2)+(8u<<20);
+struct DecodeInput {
+    std::uint32_t token;
+    std::int32_t position;
+};
 struct Workspace {
+    DecodeInput* decode;
     B *hidden, *next, *nx, *projection, *qkv, *z, *a, *b, *gate, *up;
     B *q, *k, *v, *context, *gated;
     float *fqkv, *conv, *fz, *fa, *fb, *core, *fgated, *tail, *gate_weights;
@@ -33,17 +38,68 @@ struct Workspace {
         fqkv=fp(8192); conv=fp(8192); fz=fp(4096); fa=fp(32); fb=fp(32); core=fp(4096); fgated=fp(4096);
         tail=static_cast<float*>(take(3*8192*4)); gate_weights=static_cast<float*>(take(24*64*4));
         scan_bytes=scan::workspace_bytes({t,16,32,128,128,8192,8192,8192});
-        scan=take(scan_bytes); blas=take(4<<20); tile=take(t>8 ? tile_bytes : 0); bytes=offset;
+        scan=take(scan_bytes); blas=take(4<<20); tile=take(t>8 ? tile_bytes : 0);
+        decode=static_cast<DecodeInput*>(take(sizeof(DecodeInput))); bytes=offset;
     }
 };
-unsigned blocks(std::size_t n) { return unsigned(std::min<std::size_t>((n+255)/256,65535)); }
 template<class To,class From> __global__ void convert(const From* x,To* y,std::size_t n) {
     for (std::size_t i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=std::size_t(gridDim.x)*blockDim.x)
         y[i]=To(float(x[i]));
 }
-__global__ void residual(const B* x,const B* p,B* y,std::size_t n) {
-    for (std::size_t i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=std::size_t(gridDim.x)*blockDim.x)
-        y[i]=__float2bfloat16_rn(__bfloat162float(x[i])+__bfloat162float(p[i]));
+constexpr unsigned convert_threads=256;
+__host__ __device__ constexpr unsigned pair_blocks(unsigned elements) {
+    return (elements+2*convert_threads-1)/(2*convert_threads);
+}
+struct GdnInput {
+    const B* input;
+    float* output;
+    unsigned elements;
+};
+template<bool MayBeUnaligned=false>
+__device__ bool convert_gdn_input(GdnInput buffer,unsigned& block) {
+    const auto count=pair_blocks(buffer.elements);
+    if (block>=count) {
+        block-=count;
+        return false;
+    }
+    const auto i=block*blockDim.x+threadIdx.x;
+    if (i<buffer.elements/2) {
+        float2 pair;
+        if (MayBeUnaligned && reinterpret_cast<std::uintptr_t>(buffer.input)%alignof(__nv_bfloat162))
+            pair=make_float2(__bfloat162float(buffer.input[2*i]),__bfloat162float(buffer.input[2*i+1]));
+        else
+            pair=__bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(buffer.input)[i]);
+        reinterpret_cast<float2*>(buffer.output)[i]=pair;
+    }
+    return true;
+}
+__global__ void convert_gdn_inputs(GdnInput qkv,GdnInput z,GdnInput a,GdnInput b,GdnInput tail) {
+    unsigned block=blockIdx.x;
+    // A CTA stays within one aligned source and destination.
+    if (convert_gdn_input(qkv,block) || convert_gdn_input(z,block) ||
+        convert_gdn_input(a,block) || convert_gdn_input(b,block)) return;
+    convert_gdn_input<true>(tail,block);
+}
+__global__ void convert_gdn_outputs(const float* history,B* tail,const float* activation,B* gated,
+                                    unsigned elements) {
+    constexpr unsigned history_elements=3*8192;
+    const bool is_tail=blockIdx.x<pair_blocks(history_elements);
+    const auto block=is_tail ? blockIdx.x : blockIdx.x-pair_blocks(history_elements);
+    const auto i=block*blockDim.x+threadIdx.x;
+    if (i<(is_tail ? history_elements : elements)/2) {
+        const auto pair=reinterpret_cast<const float2*>(is_tail ? history : activation)[i];
+        if (is_tail && reinterpret_cast<std::uintptr_t>(tail)%alignof(__nv_bfloat162)) {
+            tail[2*i]=__float2bfloat16_rn(pair.x);
+            tail[2*i+1]=__float2bfloat16_rn(pair.y);
+        } else {
+            reinterpret_cast<__nv_bfloat162*>(is_tail ? tail : gated)[i]=__float22bfloat162_rn(pair);
+        }
+    }
+}
+__global__ void prepare_decode(const abi::DeviceStepControlBlock* control,DecodeInput* input) {
+    input->token=static_cast<std::uint32_t>(control->reserved[0]);
+    const auto delta=static_cast<std::int32_t>(control->reserved[1]);
+    input->position=static_cast<std::int32_t>(std::int64_t(control->tape_pos)+delta);
 }
 Status invalid(const char* s) { return {host::StatusCode::kInvalidArgument,s}; }
 void check(cudaError_t e) { if (e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
@@ -158,10 +214,35 @@ Status CortexTrunk::forward(const std::uint32_t* ids,const B* embedding,int t,
         !f.recurrent || !f.convolution || !f.last_hidden || pos.count<unsigned(t) ||
         !pos.positions_t || !pos.positions_h || !pos.positions_w || f.tape_pos>tape.capacity ||
         unsigned(t)>tape.capacity-f.tape_pos) return invalid("invalid trunk forward inputs/state");
+    TP_TRY(prepare_forward_stream(s));
+    TP_TRY(forward_impl(ids,embedding,t,pos,tape,f,output,nullptr,s));
+    f.tape_pos+=unsigned(t);
+    return {};
+}
+Status CortexTrunk::prepare_forward_stream(cudaStream_t s) {
+    if (!workspace_) return invalid("trunk not initialized");
     Workspace ws(workspace_,max_seq_len_);
     // cublasSetStream resets its user workspace; install it after stream selection.
     if (cublasSetStream(blas_,s)!=CUBLAS_STATUS_SUCCESS ||
         cublasSetWorkspace(blas_,ws.blas,4<<20)!=CUBLAS_STATUS_SUCCESS) return invalid("cuBLAS stream/workspace");
+    return {};
+}
+Status CortexTrunk::forward_decode1_indirect(const abi::DeviceStepControlBlock* control,
+    const abi::TapeView& tape,const abi::FrontierView& f,B* output,cudaStream_t s) {
+    if (!workspace_ || attention_!=fp8_tape_attention || !control || !output ||
+        !f.recurrent || !f.convolution || !f.last_hidden)
+        return invalid("invalid indirect trunk inputs/state");
+    Workspace ws(workspace_,max_seq_len_);
+    prepare_decode<<<1,1,0,s>>>(control,ws.decode);
+    TP_TRY(Status::cuda(cudaGetLastError(),"prepare indirect decode"));
+    const auto position=reinterpret_cast<abi::DeviceAddr>(&ws.decode->position);
+    return forward_impl(&ws.decode->token,nullptr,1,{position,position,position,1,0},
+                        tape,f,output,control,s);
+}
+Status CortexTrunk::forward_impl(const std::uint32_t* ids,const B* embedding,int t,
+    const abi::PositionPlan& pos,const abi::TapeView& tape,const abi::FrontierView& f,
+    B* output,const abi::DeviceStepControlBlock* control,cudaStream_t s) {
+    Workspace ws(workspace_,max_seq_len_);
     auto hidden=ws.hidden,next=ws.next;
     if (ids) TP_TRY(embedding_lookup_bf16(weights_.embedding,ids,hidden,t,s));
     else TP_TRY(Status::cuda(cudaMemcpyAsync(hidden,embedding,std::size_t(t)*4096*2,cudaMemcpyDeviceToDevice,s),"input embeddings"));
@@ -185,9 +266,9 @@ Status CortexTrunk::forward(const std::uint32_t* ids,const B* embedding,int t,
                          w.n==8192 ? bucket->qkv : bucket->square;
         return plan.run(w,x,y,s);
     };
+    TP_TRY(norm(hidden,weights_.layers[0].input_norm,ws.nx,t,4096));
     for (int l=0;l<32;++l) {
         const auto& w=weights_.layers[l];
-        TP_TRY(norm(hidden,w.input_norm,ws.nx,t,4096));
         if (l%4==3) {
             TP_TRY(linear(ws.nx,w.q_proj,ws.qkv,4096,8192));
             TP_TRY(linear(ws.nx,w.k_proj,ws.k,4096,1024));
@@ -195,7 +276,11 @@ Status CortexTrunk::forward(const std::uint32_t* ids,const B* embedding,int t,
             TP_TRY(attention::split_q_gate_bf16(ws.qkv,ws.q,ws.z,t,16,256,s));
             TP_TRY(norm(ws.q,w.q_norm,ws.q,t*16,256)); TP_TRY(norm(ws.k,w.k_norm,ws.k,t*4,256));
             TP_TRY(rope::mrope_bf16(ws.q,ws.q,t,16,pos,s)); TP_TRY(rope::mrope_bf16(ws.k,ws.k,t,4,pos,s));
-            TP_TRY(attention_(tape,unsigned(l/4),ws.q,ws.k,ws.v,ws.context,t,int(f.tape_pos),attention_context_,s));
+            if (control)
+                TP_TRY(tape::tape_gqa_decode1_indirect_bf16(tape,attention_context_.device,
+                    attention_context_.workspace,unsigned(l/4),ws.q,ws.k,ws.v,ws.context,control,s));
+            else
+                TP_TRY(attention_(tape,unsigned(l/4),ws.q,ws.k,ws.v,ws.context,t,int(f.tape_pos),attention_context_,s));
             TP_TRY(attention::apply_output_gate_bf16(ws.context,ws.z,ws.gated,n,s));
             TP_TRY(linear(ws.gated,w.o_proj,ws.projection,4096,4096));
         } else {
@@ -204,33 +289,34 @@ Status CortexTrunk::forward(const std::uint32_t* ids,const B* embedding,int t,
             auto tail=reinterpret_cast<B*>(f.convolution)+g*3*8192;
             TP_TRY(nv(w.qkv,ws.nx,ws.qkv)); TP_TRY(nv(w.z,ws.nx,ws.z));
             TP_TRY(linear(ws.nx,w.a,ws.a,4096,32)); TP_TRY(linear(ws.nx,w.b,ws.b,4096,32));
-            convert<<<blocks(std::size_t(t)*8192),256,0,s>>>(ws.qkv,ws.fqkv,std::size_t(t)*8192);
-            convert<<<blocks(n),256,0,s>>>(ws.z,ws.fz,n);
-            convert<<<blocks(std::size_t(t)*32),256,0,s>>>(ws.a,ws.fa,std::size_t(t)*32);
-            convert<<<blocks(std::size_t(t)*32),256,0,s>>>(ws.b,ws.fb,std::size_t(t)*32);
-            convert<<<96,256,0,s>>>(tail,ws.tail,std::size_t(3)*8192);
+            constexpr unsigned history=3*8192;
+            const unsigned qkv_elements=unsigned(t)*8192, z_elements=unsigned(t)*4096;
+            const unsigned gate_elements=unsigned(t)*32;
+            const unsigned input_blocks=pair_blocks(qkv_elements)+pair_blocks(z_elements)+
+                                        2*pair_blocks(gate_elements)+pair_blocks(history);
+            convert_gdn_inputs<<<input_blocks,convert_threads,0,s>>>(
+                {ws.qkv,ws.fqkv,qkv_elements},{ws.z,ws.fz,z_elements},
+                {ws.a,ws.fa,gate_elements},{ws.b,ws.fb,gate_elements},{tail,ws.tail,history});
             const auto gates=ws.gate_weights+g*64;
             TP_TRY(gdn::causal_conv1d_bf16_boundary(ws.fqkv,{w.conv,gdn::WeightType::BF16},ws.tail,ws.conv,ws.tail,t,8192,true,s));
-            convert<<<96,256,0,s>>>(ws.tail,tail,std::size_t(3)*8192);
             gdn::Sequence seq{{t,16,32,128,128,8192,8192,8192},ws.conv,ws.conv+2048,ws.conv+4096,
                               ws.fa,ws.fb,gates,gates+32,state};
             if (t<=8) TP_TRY(gdn::sequential(seq,ws.core,state,ws.scan,ws.scan_bytes,{},s));
             else TP_TRY(scan::chunkwise(seq,ws.core,state,ws.scan,ws.scan_bytes,32,{},s));
             TP_TRY(gdn::gated_rmsnorm(ws.core,ws.fz,{w.gated_norm,gdn::WeightType::BF16},ws.fgated,t*32,128,1e-6f,s));
-            convert<<<blocks(n),256,0,s>>>(ws.fgated,ws.gated,n);
+            convert_gdn_outputs<<<pair_blocks(history)+pair_blocks(z_elements),convert_threads,0,s>>>(
+                ws.tail,tail,ws.fgated,ws.gated,z_elements);
             TP_TRY(nv(w.out,ws.gated,ws.projection));
         }
-        residual<<<blocks(n),256,0,s>>>(hidden,ws.projection,next,n);
-        TP_TRY(norm(next,w.post_norm,ws.nx,t,4096));
+        TP_TRY(norm::residual_add_rmsnorm_bf16(hidden,ws.projection,w.post_norm,next,ws.nx,t,s));
         TP_TRY(nv(w.gate,ws.nx,ws.gate)); TP_TRY(nv(w.up,ws.nx,ws.up));
         TP_TRY(norm::swiglu_bf16(ws.gate,ws.up,ws.gate,std::size_t(t)*12288,s));
         TP_TRY(nv(w.down,ws.gate,ws.projection));
-        residual<<<blocks(n),256,0,s>>>(next,ws.projection,hidden,n);
-        TP_TRY(Status::cuda(cudaGetLastError(),"trunk layer"));
+        const bool last=l==31;
+        const auto* weight=last ? weights_.final_norm : weights_.layers[l+1].input_norm;
+        TP_TRY(norm::residual_add_rmsnorm_bf16(next,ws.projection,weight,hidden,last ? output : ws.nx,t,s));
     }
-    TP_TRY(norm(hidden,weights_.final_norm,output,t,4096));
     TP_TRY(Status::cuda(cudaMemcpyAsync(reinterpret_cast<void*>(f.last_hidden),output+std::size_t(t-1)*4096,8192,cudaMemcpyDeviceToDevice,s),"last hidden"));
-    f.tape_pos+=unsigned(t);
     return {};
 }
 #undef TP_TRY

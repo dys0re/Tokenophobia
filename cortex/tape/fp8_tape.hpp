@@ -1,4 +1,5 @@
 #pragma once
+#include "core/abi/control.hpp"
 #include "core/abi/state.hpp"
 #include "core/abi/device_spec.hpp"
 #include "core/host/status.hpp"
@@ -39,4 +40,9 @@ host::Status tape_gqa_attention_bf16(const abi::TapeView&, const abi::DeviceSpec
     TapeAttentionWorkspace, std::uint32_t layer, const __nv_bfloat16* q,
     __nv_bfloat16* out, std::uint32_t q_len, std::uint32_t q_start_pos,
     std::uint32_t context_len, cudaStream_t stream);
+// Appends and attends at the device cursor. The caller must stage tape_pos < capacity.
+host::Status tape_gqa_decode1_indirect_bf16(const abi::TapeView&, const abi::DeviceSpec&,
+    const TapeAttentionWorkspace&, unsigned layer, const __nv_bfloat16* q,
+    const __nv_bfloat16* k, const __nv_bfloat16* v, __nv_bfloat16* out,
+    const abi::DeviceStepControlBlock* control, cudaStream_t stream);
 }

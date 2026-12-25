@@ -45,7 +45,19 @@ public:
     host::Status forward(const std::uint32_t* ids, const __nv_bfloat16* embeddings,
         int tokens, const abi::PositionPlan&, const abi::TapeView&,
         abi::FrontierView&, __nv_bfloat16* output, cudaStream_t = nullptr);
+    // Install the fixed stream and workspace before beginning decode capture.
+    host::Status prepare_forward_stream(cudaStream_t);
+    // Capture or enqueue one FP8 decode at a device-selected position. The
+    // caller owns the cursor and keeps the captured addresses and stream fixed.
+    // control supplies tape_pos < tape capacity, reserved[0] as the token ID,
+    // and reserved[1] as the signed RoPE position delta.
+    host::Status forward_decode1_indirect(const abi::DeviceStepControlBlock*,
+        const abi::TapeView&, const abi::FrontierView&, __nv_bfloat16* output, cudaStream_t);
 private:
+    host::Status forward_impl(const std::uint32_t* ids, const __nv_bfloat16* embeddings,
+        int tokens, const abi::PositionPlan&, const abi::TapeView&,
+        const abi::FrontierView&, __nv_bfloat16* output, const abi::DeviceStepControlBlock*,
+        cudaStream_t);
     struct PrefillBucket {
         int rows{};
         ops::Nvfp4PrefillPlan qkv, square, expand, down;
