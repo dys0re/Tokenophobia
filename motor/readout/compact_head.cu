@@ -32,7 +32,9 @@ template<int M> __global__ void tiles(CompactLexiconHead h,const __nv_bfloat16* 
             HeadResult r=empty();
             if (legal && !isnan(sum[row])) r={static_cast<std::uint32_t>(v),h.token_ids?h.token_ids[v]:static_cast<std::uint32_t>(v),sum[row]};
             local[row*4+warp]=r;
-            if (logits && v<h.vocab) logits[std::uint64_t(row)*h.vocab+v]=r.best_logit;
+            // Preserve raw legal logits so downstream per-row masks can
+            // distinguish NaN (ignored) from an actual negative infinity.
+            if (logits && v<h.vocab) logits[std::uint64_t(row)*h.vocab+v]=legal?sum[row]:-CUDART_INF_F;
         }
     }
     __syncthreads();

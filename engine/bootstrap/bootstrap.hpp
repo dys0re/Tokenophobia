@@ -5,6 +5,8 @@
 #include <optional>
 
 namespace tp::engine {
+enum class BurstPolicy { ActionAware, LegacySuffix };
+
 struct EngineConfig {
     std::filesystem::path model_dir, lexicon_path, tokenizer_path;
     std::uint32_t max_prompt_tokens = 1024, tape_capacity = 0;
@@ -15,6 +17,7 @@ struct EngineConfig {
     // Explicit control-plane-only replay; never substitutes for model inference.
     bool recorded_replay_only = false;
     bool enable_thought_escape = false;
+    BurstPolicy burst_policy = BurstPolicy::ActionAware;
 };
 struct RuntimeTelemetry {
     abi::DeviceSpec device{};

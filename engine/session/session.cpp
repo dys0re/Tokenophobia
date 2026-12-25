@@ -9,7 +9,7 @@
 namespace tp::engine {
 using namespace detail;
 namespace {
-constexpr abi::TokenId action_start=248077, thought_start=248080, thought_end=248081, im_end=248046;
+constexpr abi::TokenId action_start=248077, action_end=248078, thought_start=248080, thought_end=248081, im_end=248046;
 constexpr abi::TokenId image_pad=248056, vision_start=248053, vision_end=248054;
 constexpr unsigned image_rows=880, image_width=40, hidden=4096;
 host::Status validate_gdn(const cortex::gdn::GdnTelemetryMetrics& metrics) {
@@ -32,6 +32,15 @@ std::uint64_t hash_frame_bytes(FrameBytes frame) {
     auto result=basis;
     for (auto lane:hash) result=(result^lane)*prime;
     return result;
+}
+ActionHistory make_action_history(std::span<const abi::TokenId> tokens, bool complete) {
+    ActionHistory history{};
+    if (complete && tokens.size()<=history.ids.size()) {
+        std::copy(tokens.begin(),tokens.end(),history.ids.begin());
+        history.length=static_cast<std::uint32_t>(tokens.size());
+        history.valid=true;
+    }
+    return history;
 }
 abi::MotorState predict(clock::IActuator& actuator,const abi::ActionPacket& packet) {
     auto state=actuator.query_observed_state();
@@ -56,7 +65,12 @@ Session::~Session() {
 }
 abi::Epoch Session::epoch() const { return runtime_.impl_->tx.canonical_frontier().epoch+pending_async_tail_; }
 std::size_t Session::receipt_count() const { return runtime_.impl_->receipts.retained_count(); }
+void Session::publish_action(const ActionHistory& history) {
+    committed_action_=history;
+    action_history_current_=true;
+}
 void Session::clear_async_tail() {
+    pending_action_={};
     pending_async_tail_=false;
     pending_tail_launched_=false;
     pending_tail_len_=0;
@@ -101,6 +115,7 @@ host::Status Session::drain_async_tail() {
         check(r.tx.propose(pending_tail_len_));
         check(r.tx.verify(pending_tail_len_));
         check(r.tx.commit_transaction(pending_tail_len_,{},compute));
+        publish_action(pending_action_);
         clear_async_tail();
         return {};
     } catch (const std::exception& e) { return fail_async_tail(e); }
@@ -179,6 +194,8 @@ host::Status Session::reset() {
         pending_shadow_commit_=false;
         pending_shadow_len_=0;
         r.reset_window();
+        committed_action_=pending_action_=anchor_action_={};
+        action_history_current_=false;
         r.vision_cache={};
         check(cudaStreamSynchronize(r.pipeline.compute_stream()));
         r.tail_poisoned=false;
@@ -215,6 +232,8 @@ host::Status Session::finish_shadow(bool commit,abi::Transaction& tx,abi::Epoch&
     auto status=commit?r.tx.commit_transaction(pending_shadow_len_,{},r.pipeline.compute_stream()):
         r.tx.abort_transaction();
     if (!status) return status;
+    if (commit) publish_action(pending_action_);
+    pending_action_={};
     pending_shadow_commit_=false;
     pending_shadow_len_=0;
     tx=r.tx.current_transaction();
@@ -239,6 +258,7 @@ host::Status Session::checkpoint_anchor(abi::Epoch& epoch,std::uint32_t& tape_po
         return status;
     }
     r.anchor_recorded_state=r.recorded_state;
+    anchor_action_=action_history_current_?committed_action_:ActionHistory{};
     canonical_position(epoch,tape_pos);
     return {};
 }
@@ -248,6 +268,8 @@ host::Status Session::rollback_anchor(abi::Epoch& epoch,std::uint32_t& tape_pos)
     const auto status=r.tx.rollback_anchor(r.pipeline.compute_stream());
     if (!status) return status;
     r.recorded_state=r.anchor_recorded_state;
+    publish_action(anchor_action_);
+    pending_action_={};
     canonical_position(epoch,tape_pos);
     return {};
 }
@@ -298,7 +320,10 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
         require(std::size_t(std::count(prompt.begin(),prompt.end(),image_pad))==frames.size()*image_rows,
             "unmapped image placeholders");
         for (auto id:prompt) require(id<motor::MotorLexicon::vocab,"prompt token range");
-        if (mode==SessionMode::StatelessWindow) r.reset_window();
+        if (mode==SessionMode::StatelessWindow) {
+            action_history_current_=false;
+            r.reset_window();
+        }
         require(!r.recorded_state,"recorded replay state cannot feed model inference; reset the window");
         allow_thought=allow_thought && r.config.enable_thought_escape;
         out={}; out.step_id=++step_id_; out.token_ids.reserve(max_tokens);
@@ -473,64 +498,112 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
             }
         }
         if (first==action_start) { append(first); forward(first); }
+        const bool async_tail_eligible=commit_on_finish && !actuator &&
+            mode==SessionMode::PersistentTape && !out.thought_escape;
         bool defer_tail=false;
         auto append_readout=[&](abi::TokenId token) {
             append(token);
-            defer_tail=commit_on_finish && !actuator && mode==SessionMode::PersistentTape &&
-                !out.thought_escape && grammar.is_complete() && out.token_ids.size()>=2;
+            defer_tail=async_tail_eligible && grammar.is_complete() && out.token_ids.size()>=2;
             if (defer_tail) ++out.decode_weight_sweeps; // Include the scheduled final sweep.
             else forward(token);
         };
+        const bool action_aware=r.config.burst_policy==BurstPolicy::ActionAware;
+        const auto previous_action=action_aware && burst && mode==SessionMode::PersistentTape && action_history_current_ &&
+            committed_action_.valid?std::span<const abi::TokenId>(committed_action_.ids.data(),committed_action_.length):
+            std::span<const abi::TokenId>{};
+        std::optional<abi::TokenId> correction;
         while (!out.action_tokens.empty() && out.token_ids.size()<max_tokens && !grammar.is_complete()) {
-            abi::TokenId candidates[8]{}; std::uint32_t masks[8*16]{};
-            const auto length=(burst && r.proposal)?r.proposal->propose(out.action_tokens,grammar,
-                std::min<unsigned>(8,max_tokens-unsigned(out.token_ids.size())),candidates):0;
-            if (length>=2) {
-                auto draft_grammar=grammar;
-                for (unsigned i=0;i<length;++i) { draft_grammar.legal_mask(masks+i*16); check(draft_grammar.advance(candidates[i])); }
-                auto& committed=r.tx.shadow_frontier();
-                auto draft=committed;
-                draft.recurrent=addr(r.burst_bank.p);
-                draft.convolution=draft.recurrent+r.geometry.recurrent_bytes;
-                draft.last_hidden=draft.convolution+r.geometry.conv_bytes;
-                // The enclosing action remains unpublished. A separate preallocated
-                // scratch bank isolates rejected GDN/conv state from its shadow.
-                check(cudaMemcpyAsync(r.burst_bank.p,reinterpret_cast<void*>(committed.recurrent),
-                    r.burst_bank.storage.size(),cudaMemcpyDeviceToDevice,compute));
-                r.forward_tokens(std::span(candidates,length),draft); ++out.decode_weight_sweeps; ++out.burst_proposals;
-                motor::BurstVerifyResult verified{};
-                check(r.verifier.verify(r.head,reinterpret_cast<const __nv_bfloat16*>(committed.last_hidden),
-                    r.output.p,candidates,masks,length,length<=2?2:length<=4?4:8,verified,compute));
-                r.staged=0;
-                require(verified.accepted_len<=length,"invalid accepted prefix");
-                if (verified.accepted_len==length) {
-                    check(cudaMemcpyAsync(reinterpret_cast<void*>(committed.recurrent),r.burst_bank.p,
-                        r.burst_bank.storage.size(),cudaMemcpyDeviceToDevice,compute));
-                    committed.tape_pos=draft.tape_pos;
-                    for (unsigned i=0;i<length;++i) append(candidates[i]);
-                } else {
-                    // Replay only the accepted prefix; speculative tape rows beyond
-                    // tape_pos remain unreachable and are overwritten on correction.
-                    auto correction=verified.next_token;
-                    if (verified.accepted_len!=0) {
-                        for (unsigned i=0;i<verified.accepted_len;++i) append(candidates[i]);
-                        r.forward_tokens(std::span(candidates,verified.accepted_len),committed);
-                        ++out.decode_weight_sweeps;
-                        std::uint32_t legal[16]{};
-                        grammar.legal_mask(legal);
-                        correction=readout(r.head,legal);
-                        if (correction!=verified.next_token) ++out.burst_correction_overrides;
-                    } else {
-                        require(std::isfinite(verified.next_logit),"invalid burst correction");
+            abi::TokenId tok0;
+            if (correction) {
+                tok0=*correction;
+                correction.reset();
+            } else {
+                std::uint32_t legal[16];
+                grammar.legal_mask(legal);
+                tok0=readout(r.head,legal);
+            }
+
+            abi::TokenId candidates[8]{};
+            const auto cap=std::min<unsigned>(8,max_tokens-unsigned(out.token_ids.size()));
+            unsigned length=0;
+            auto draft_family=motor::DraftFamily::None;
+            if (burst && r.proposal && cap>=2) {
+                if (action_aware && !out.thought_escape && tok0!=action_end) {
+                    auto after_first=grammar;
+                    check(after_first.advance(tok0));
+                    const auto proposal=motor::propose_after_known_first(r.lexicon,out.action_tokens,
+                        previous_action,tok0,after_first,cap,candidates);
+                    if (proposal.length>=2) {
+                        ++out.burst_prechecks;
+                        const bool ends_with_action_end=candidates[proposal.length-1]==action_end;
+                        if (motor::is_burst_profitable(proposal.family,proposal.length,ends_with_action_end,
+                                async_tail_eligible)) {
+                            length=proposal.length;
+                            draft_family=proposal.family;
+                        } else ++out.burst_cost_skips;
                     }
-                    append_readout(correction);
+                } else if (!action_aware) {
+                    length=r.proposal->propose(out.action_tokens,grammar,cap,candidates);
+                    if (length>=2) {
+                        ++out.burst_prechecks;
+                        if (tok0!=candidates[0]) {
+                            ++out.burst_precheck_rejects;
+                            length=0;
+                        }
+                    }
                 }
-                out.burst_accepted_tokens+=verified.accepted_len;
+            }
+            if (length<2) {
+                append_readout(tok0);
                 continue;
             }
-            std::uint32_t legal[16]; grammar.legal_mask(legal);
-            const auto token=readout(r.head,legal);
-            append_readout(token);
+
+            std::uint32_t masks[8*16]{};
+            auto draft_grammar=grammar;
+            check(draft_grammar.advance(tok0));
+            for (unsigned i=1;i<length;++i) {
+                draft_grammar.legal_mask(masks+i*16);
+                check(draft_grammar.advance(candidates[i]));
+            }
+            auto& committed=r.tx.shadow_frontier();
+            auto draft=committed;
+            draft.recurrent=addr(r.burst_bank.p);
+            draft.convolution=draft.recurrent+r.geometry.recurrent_bytes;
+            draft.last_hidden=draft.convolution+r.geometry.conv_bytes;
+            // Keep speculative GDN/conv state isolated until the batch is accepted.
+            check(cudaMemcpyAsync(r.burst_bank.p,reinterpret_cast<void*>(committed.recurrent),
+                r.burst_bank.storage.size(),cudaMemcpyDeviceToDevice,compute));
+            require(candidates[0]==tok0,"draft lost known first token");
+            r.forward_tokens(std::span(candidates,length),draft);
+            ++out.decode_weight_sweeps;
+            ++out.burst_proposals;
+            if (draft_family==motor::DraftFamily::PreviousAction) ++out.burst_previous_action_proposals;
+            motor::BurstVerifyResult verified{};
+            check(r.verifier.verify_known_first(r.head,r.output.p,candidates,masks,length,verified,compute));
+            r.staged=0;
+            require(verified.accepted_len>=1 && verified.accepted_len<=length,"invalid accepted prefix");
+            for (unsigned i=0;i<verified.accepted_len;++i) append(candidates[i]);
+            out.burst_accepted_tokens+=verified.accepted_len;
+            if (verified.accepted_len==length) {
+                ++out.burst_full_accepts;
+                check(cudaMemcpyAsync(reinterpret_cast<void*>(committed.recurrent),r.burst_bank.p,
+                    r.burst_bank.storage.size(),cudaMemcpyDeviceToDevice,compute));
+                committed.tape_pos=draft.tape_pos;
+            } else {
+                ++out.burst_partial_accepts;
+                if (verified.accepted_len==1) ++out.burst_j1_rejects;
+                // Replay the accepted prefix before reading the correction from
+                // its actual frontier. Speculative tape rows remain unreachable.
+                r.forward_tokens(std::span(candidates,verified.accepted_len),committed);
+                ++out.decode_weight_sweeps;
+                ++out.burst_replay_sweeps;
+                std::uint32_t legal[16];
+                grammar.legal_mask(legal);
+                const auto token=readout(r.head,legal);
+                if (token!=verified.next_token) ++out.burst_correction_overrides;
+                if (action_aware) correction=token;
+                else append_readout(token);
+            }
         }
         mark(2);
         // Deferred responses report the shadow state immediately before the final token.
@@ -575,7 +648,11 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
         else check(cudaStreamSynchronize(compute));
         const auto gdn=r.gdn_metrics(true);
         check(validate_gdn(gdn));
+        const bool persistent=mode==SessionMode::PersistentTape;
+        const auto history=persistent?make_action_history(out.action_tokens,grammar.is_complete() && !out.thought_escape):
+            ActionHistory{};
         if (defer_tail) {
+            pending_action_=history;
             out.async_tail=true;
             pending_async_tail_=true;
             pending_tail_token_=out.token_ids.back();
@@ -587,11 +664,14 @@ host::Status Session::step_inference(SessionMode mode,std::span<const FrameBytes
             out.transaction_phase=out.transaction.phase;
         } else if (actuator) {
             check(r.tx.commit_transaction(length,{},compute));
+            if (persistent) publish_action(history);
             complete(out,*actuator,expected,false);
         } else {
             if (commit_on_finish) {
                 check(r.tx.commit_transaction(length,{},compute));
+                if (persistent) publish_action(history);
             } else {
+                pending_action_=history;
                 pending_shadow_commit_=out.pending_commit=true;
                 pending_shadow_len_=length;
             }
@@ -625,7 +705,10 @@ host::Status Session::step_recorded_replay(std::span<const abi::TokenId> tokens,
         const auto compute=r.pipeline.compute_stream();
         motor::DecodedAction decoded; check(motor::decode(tokens,r.lexicon,decoded)); require(!decoded.is_thought_escape,"replay requires a complete action");
         require(tokens.size()<r.tape.capacity,"recorded action exceeds tape");
-        if (mode_==SessionMode::StatelessWindow) r.reset_window();
+        if (mode_==SessionMode::StatelessWindow) {
+            action_history_current_=false;
+            r.reset_window();
+        }
         const auto length=unsigned(tokens.size());
         require(length+1<=r.tape.capacity-r.tx.canonical_frontier().tape_pos,"persistent tape full; start an explicit new window");
         out={}; out.step_id=++step_id_; out.action_tokens.assign(tokens.begin(),tokens.end());
@@ -650,6 +733,7 @@ host::Status Session::step_recorded_replay(std::span<const abi::TokenId> tokens,
         check(materialize(proposed,r.tx.shadow_frontier(),compute)); check(r.tx.propose(proposed));
         const auto accepted=kind==0?0:length; check(r.tx.verify(accepted));
         check(r.tx.commit_transaction(accepted,materialize,compute));
+        if (accepted && mode_==SessionMode::PersistentTape) publish_action(make_action_history(tokens,true));
         complete(out,actuator,expected,accepted==0); out.total_step_ms=elapsed(start); return {};
     } catch (const std::exception& e) { recover(); return {host::StatusCode::kInvalidState,e.what()}; }
 }

@@ -91,6 +91,18 @@ void synthetic() {
                     r.valid_len==length && r.bucket_capacity==bucket,"O5 prefix/padding/h0 alignment failure");
                 require(accepted==length?std::isinf(r.next_logit):r.next_logit==(accepted%2?0.0f:1.0f),
                         "O5 correction logit failure");
+                if (length>=2 && accepted>=1) {
+                    motor::BurstVerifyResult known{};
+                    allocations=0; guarded=true;
+                    status=verifier.verify_known_first(head,draft.p,device?candidate_dev.p:candidates.data(),
+                        device?mask_dev.p:masks.data(),length,known,device?stream:nullptr);
+                    guarded=false; check(status);
+                    const auto tail=length-1;
+                    const auto tail_bucket=tail<=1?1u:tail<=2?2u:tail<=4?4u:8u;
+                    require(!allocations && known.accepted_len==r.accepted_len && known.next_token==r.next_token &&
+                        !std::memcmp(&known.next_logit,&r.next_logit,sizeof(float)) &&
+                        known.valid_len==length && known.bucket_capacity==tail_bucket,"known-first equivalence failure");
+                }
                 ++calls;
             }
         }
@@ -107,6 +119,21 @@ void synthetic() {
             std::isinf(r.next_logit),"empty legal set failure");
     require(!verifier.verify(head,h0.p,nullptr,&candidate,mask,0,2,r),"zero length accepted");
     require(!verifier.verify(head,h0.p,nullptr,&candidate,mask,1,3,r),"invalid bucket accepted");
+    for (bool nan_row:{false,true}) {
+        std::vector<B> first(4096,__float2bfloat16(0));
+        std::vector<B> hidden(8*4096,__float2bfloat16(nan_row?std::numeric_limits<float>::quiet_NaN():0.0f));
+        h0.upload(first); draft.upload(hidden);
+        const unsigned candidates[]={1000,abi::kInvalidToken};
+        unsigned masks[2*16]{};
+        masks[0]=1;
+        if (nan_row) masks[16]=1;
+        motor::BurstVerifyResult known{};
+        check(verifier.verify(head,h0.p,draft.p,candidates,masks,2,2,r));
+        check(verifier.verify_known_first(head,draft.p,candidates,masks,2,known));
+        require(r.accepted_len==1 && known.accepted_len==r.accepted_len && r.next_token==abi::kInvalidToken &&
+            known.next_token==r.next_token && r.next_logit==-std::numeric_limits<float>::infinity() &&
+            known.next_logit==r.next_logit,"known-first empty-mask or NaN row handling");
+    }
     check(cudaStreamDestroy(stream));
     std::cout<<"O5 PASS: 44 unique (L,a); "<<cases<<" bucket cases; "<<calls
              <<" host/device clean/poison checks; Trap#9, per-position masks, ties; verify allocations=0\n";
@@ -146,6 +173,71 @@ void proposals(const motor::MotorLexicon& lex) {
     }
     std::cout<<"PASS: suffix DFA legality, wheel present/absent, S0..S5 held/empty, cap and completion\n";
 }
+void action_proposals(const motor::MotorLexicon& lex) {
+    using motor::DraftFamily;
+    constexpr unsigned start=248077, end=248078, sep=248079, zero=15, space=220;
+    unsigned candidates[8]{};
+    auto propose=[&](std::span<const unsigned> committed,unsigned known,std::span<const unsigned> previous={},
+                     unsigned cap=8) {
+        motor::MotorGrammar grammar(lex);
+        for (auto token:committed) check(grammar.advance(token));
+        check(grammar.advance(known));
+        const auto draft=motor::propose_after_known_first(lex,committed,previous,known,grammar,cap,candidates);
+        if (draft.length) {
+            require(candidates[0]==known && draft.length<=cap && draft.length<=8,"invalid action draft bounds");
+            for (unsigned i=1;i<draft.length;++i) check(grammar.advance(candidates[i]));
+        }
+        return draft;
+    };
+    const unsigned zero_prefix[]={zero,space,zero,space,zero,sep};
+    auto draft=propose(std::span(&start,1),zero);
+    require(draft.family==DraftFamily::ZeroPrefix && draft.length==6 &&
+        std::equal(std::begin(zero_prefix),std::end(zero_prefix),candidates),"six-token zero prefix");
+    const unsigned previous[]={start,zero,space,zero,space,zero,sep,sep,sep,sep,sep,sep,end};
+    draft=propose(std::span(&start,1),zero,previous);
+    require(draft.family==DraftFamily::PreviousAction && draft.length==8 &&
+        std::equal(previous+1,previous+9,candidates),"matching previous zero action");
+    draft=propose(std::span(&start,1),zero,std::span(previous).first(7));
+    require(draft.family==DraftFamily::ZeroPrefix && draft.length==6,"previous action without a continuation");
+    draft=propose(std::span(&start,1),zero,{},2);
+    require(draft.length==2 && !motor::is_burst_profitable(draft.family,draft.length,false,false),
+        "two-token draft should skip the speculative sweep");
+    require(!motor::is_burst_profitable(DraftFamily::ClickTail,3,true,true) &&
+        motor::is_burst_profitable(DraftFamily::ClickTail,3,true,false),"async final-token cost");
+    draft=propose(std::span(previous).first(9),sep);
+    require(draft.family==DraftFamily::EmptyTail && draft.length==4 && candidates[3]==end &&
+        !motor::is_burst_profitable(draft.family,draft.length,true,false),"four-token empty-tail replay cost");
+    draft=propose(std::span(previous).first(9),sep,previous);
+    require(draft.family==DraftFamily::PreviousAction && draft.length==4 &&
+        motor::is_burst_profitable(draft.family,draft.length,true,true),"history-backed short tail");
+    require(!motor::is_burst_profitable(DraftFamily::EmptyTail,3,true,false) &&
+        motor::is_burst_profitable(DraftFamily::EmptyTail,5,true,true) &&
+        motor::is_burst_profitable(DraftFamily::ClickTail,4,true,true),"family-specific tail costs");
+    const unsigned before_dy[]={start,16,zero,space};
+    require(propose(before_dy,16).length==0 && propose(before_dy,zero).length==0,
+        "numeric draft inside dy");
+    const unsigned after_dy[]={start,16,zero,space,16};
+    draft=propose(after_dy,space);
+    require(draft.family==DraftFamily::NumericTail && candidates[1]==zero && candidates[2]==sep,
+        "numeric draft after dy");
+    std::vector<unsigned> repeat(previous,previous+8);
+    std::vector<unsigned> keys;
+    check(motor::tokenize_motor_text(" Ctrl Home",lex,keys));
+    repeat.insert(repeat.end(),keys.begin(),keys.end());
+    draft=propose(repeat,sep);
+    require(draft.family==DraftFamily::RepeatSlice && draft.length>keys.size() &&
+        std::equal(keys.begin(),keys.end(),candidates+1),"symmetric keyup at slice boundary");
+    repeat.push_back(sep);
+    draft=propose(repeat,keys.front());
+    require(draft.family==DraftFamily::RepeatSlice && draft.length>=keys.size() &&
+        std::equal(keys.begin(),keys.end(),candidates),"symmetric keyup from matching slice prefix");
+    std::vector<unsigned> click(previous,previous+12);
+    check(motor::tokenize_motor_text(" LB",lex,click));
+    click.push_back(end);
+    draft=propose(std::span(click).first(9),click[9],click);
+    require(draft.family==DraftFamily::ClickTail && candidates[draft.length-1]==end,"matching prior click tail");
+    std::cout<<"M14 action drafting families and profitability PASS\n";
+}
 struct Snapshot {
     std::vector<float> recurrent;
     std::vector<B> conv,last;
@@ -180,7 +272,7 @@ void real(const std::filesystem::path& model,const std::filesystem::path& fixtur
     cortex::trunk::CheckpointLoader checkpoint; checkpoint.load(model,abi::ResidencyPolicy::CompactOnly);
     motor::MotorLexicon lex; check(lex.load((fixture/"motor.tplexicon").string()));
     check(lex.load_tokenizer((model/"tokenizer.json").string()));
-    proposals(lex);
+    proposals(lex); action_proposals(lex);
     motor::CompactLexiconReadout head; check(head.initialize(lex,8));
     motor::BurstVerifier verifier; check(verifier.initialize(lex));
     motor::SuffixProposalSource proposer(lex);
@@ -459,7 +551,15 @@ void real(const std::filesystem::path& model,const std::filesystem::path& fixtur
 }
 int main(int argc,char** argv) {
     try {
-        require(argc==3,"usage: m4_burst_e2e MODEL FIXTURE");
+        require(argc==3 || argc==4,"usage: m4_burst_e2e MODEL FIXTURE or --policy-only FIXTURE TOKENIZER");
+        if (argc==4 && std::string_view(argv[1])=="--policy-only") {
+            motor::MotorLexicon lex;
+            check(lex.load((std::filesystem::path(argv[2])/"motor.tplexicon").string()));
+            check(lex.load_tokenizer(argv[3]));
+            action_proposals(lex);
+            return 0;
+        }
+        require(argc==3,"unexpected burst test arguments");
         std::cout<<std::setprecision(10);
         // Resolve optional preload hooks dynamically; undefined weak symbols may be
         // resolved to zero by non-PIE links before the dynamic loader sees them.

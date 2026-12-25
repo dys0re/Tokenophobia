@@ -41,6 +41,10 @@ int main(int argc,char** argv) {
         auto first=std::find(prompt.begin(),prompt.end(),248056u); require(first!=prompt.end(),"image placeholders missing");
         audit_positive_control();
         EngineConfig config; config.model_dir=model; config.lexicon_path=fixtures/"motor.tplexicon";
+        config.burst_policy=BurstPolicy::LegacySuffix;
+        StepTelemetry legacy_serving;
+        const FrameBytes input(raw);
+        const auto begin=unsigned(first-prompt.begin());
         {
         EngineRuntime runtime(config); print_runtime(runtime.telemetry()); require(runtime.telemetry().sealed,"runtime not sealed");
         require(live_bytes==runtime.telemetry().allocated_bytes,"runtime allocation telemetry mismatch");
@@ -124,6 +128,19 @@ int main(int argc,char** argv) {
                 <<" post_seal_allocs="<<allocations<<" vram_delta_bytes="<<free_before-free_after<<'\n';
         }
         {
+            Session session(runtime);
+            check(session.reset());
+            std::size_t before{},after{},total{};
+            check(cudaMemGetInfo(&before,&total));
+            tp_m1_audit_begin();
+            check(session.step_serve(SessionMode::PersistentTape,std::span(&input,1),prompt,
+                std::span(&begin,1),false,true,32,legacy_serving));
+            check(session.drain_async_tail());
+            const auto calls=tp_m1_audit_end();
+            check(cudaMemGetInfo(&after,&total));
+            require(!calls && before==after,"legacy serving post-SEAL allocation or VRAM drift");
+        }
+        {
             Session session(runtime,SessionMode::StatelessWindow); ThrowingObservation unavailable;
             clock::MockActuator actuator; StepTelemetry out;
             const auto epoch=session.epoch(); tp_m1_audit_begin();
@@ -146,6 +163,68 @@ int main(int argc,char** argv) {
         }
         require(live_allocations.empty() && live_bytes==0,"GPU owners leaked allocations during teardown");
         std::cout<<"project_post_seal_allocs="<<project_calls<<" project_peak_bytes="<<peak_bytes<<" project_live_bytes_after_teardown="<<live_bytes<<'\n';
+        {
+            config.burst_policy=BurstPolicy::ActionAware;
+            EngineRuntime runtime(config);
+            require(runtime.telemetry().sealed && live_bytes==runtime.telemetry().allocated_bytes,
+                "action-aware runtime SEAL or allocation telemetry mismatch");
+            const auto project_calls_before=project_calls;
+            const auto user_turn=std::find(prompt.begin()+1,prompt.end(),248045u);
+            require(user_turn<first,"missing user turn in Product-923 fixture");
+            std::vector<abi::TokenId> repeat_prompt{248046,198}; // Close the previous assistant turn.
+            repeat_prompt.insert(repeat_prompt.end(),user_turn,prompt.end());
+            const auto repeat_begin=2u+unsigned(first-user_turn);
+            sealed_interval=true;
+            {
+                Session session(runtime);
+                std::array<StepTelemetry,2> steps;
+                std::size_t before{},after{},total{};
+                check(cudaMemGetInfo(&before,&total));
+                tp_m1_audit_begin();
+                for (bool burst:{false,true}) {
+                    check(session.reset());
+                    check(session.step_serve(SessionMode::PersistentTape,std::span(&input,1),prompt,
+                        std::span(&begin,1),false,burst,32,steps[burst]));
+                    check(session.drain_async_tail());
+                }
+                StepTelemetry repeated;
+                check(session.step_serve(SessionMode::PersistentTape,std::span(&input,1),repeat_prompt,
+                    std::span(&repeat_begin,1),false,true,32,repeated));
+                check(session.drain_async_tail());
+                const auto allocations=tp_m1_audit_end();
+                check(cudaMemGetInfo(&after,&total));
+                const auto& sequential=steps[0];
+                const auto& optimized=steps[1];
+                auto packet=optimized.action;
+                packet.transaction_id=sequential.action.transaction_id;
+                require(sequential.action_tokens.size()==14 && optimized.action_tokens==sequential.action_tokens &&
+                    optimized.action_wire==sequential.action_wire && optimized.tape_pos==sequential.tape_pos &&
+                    optimized.action_tokens==legacy_serving.action_tokens &&
+                    !std::memcmp(&packet,&sequential.action,sizeof(packet)),"action-aware serving packet/token parity");
+                const auto foreground=[](const StepTelemetry& step) {
+                    return step.decode_weight_sweeps-unsigned(step.async_tail);
+                };
+                require(optimized.burst_full_accepts>0 && optimized.burst_prechecks>=optimized.burst_proposals &&
+                    optimized.burst_proposals==optimized.burst_full_accepts+optimized.burst_partial_accepts &&
+                    optimized.burst_partial_accepts==optimized.burst_replay_sweeps &&
+                    foreground(optimized)<foreground(sequential),"action-aware serving failed to reduce foreground sweeps");
+                require(optimized.burst_previous_action_proposals==0 && repeated.burst_previous_action_proposals>0 &&
+                    repeated.action.token_count==repeated.action_tokens.size() && !repeated.action_tokens.empty() &&
+                    repeated.epoch==optimized.epoch+1 && repeated.tape_pos==optimized.tape_pos+
+                        repeat_prompt.size()+repeated.token_ids.size(),"persistent repeat did not use PreviousAction");
+                require(!allocations && before==after,"action-aware post-SEAL allocation or VRAM drift");
+                std::cout<<"M14 serving sequential_foreground_sweeps="<<foreground(sequential)
+                    <<" legacy_foreground_sweeps="<<foreground(legacy_serving)
+                    <<" action_aware_foreground_sweeps="<<foreground(optimized)
+                    <<" sequential_decode_ms="<<sequential.decode_ms<<" legacy_decode_ms="<<legacy_serving.decode_ms
+                    <<" action_aware_decode_ms="<<optimized.decode_ms
+                    <<" repeat_previous_action_proposals="<<repeated.burst_previous_action_proposals
+                    <<" post_seal_allocations="<<allocations<<" vram_delta_bytes="<<std::int64_t(before)-std::int64_t(after)<<'\n';
+            }
+            sealed_interval=false;
+            require(project_calls==project_calls_before,"action-aware post-SEAL project CUDA allocation/free");
+        }
+        require(live_allocations.empty() && live_bytes==0,"action-aware GPU owners leaked allocations during teardown");
         std::cout<<"PASS: real multimodal Session and 10000-step O7 recorded replay\n"; return 0;
     } catch (const std::exception& e) { std::cerr<<"FAIL: "<<e.what()<<'\n'; return 1; }
 }

@@ -65,6 +65,115 @@ std::uint32_t SuffixProposalSource::propose(std::span<const abi::TokenId> commit
     return n;
 }
 namespace {
+constexpr abi::TokenId kActionStart=248077, kActionEnd=248078, kSeparator=248079;
+constexpr abi::TokenId kZero=15, kSpace=220;
+constexpr std::array<abi::TokenId,6> kZeroPrefix{kZero,kSpace,kZero,kSpace,kZero,kSeparator};
+}
+
+ActionDraft propose_after_known_first(const MotorLexicon& lex, std::span<const abi::TokenId> committed,
+    std::span<const abi::TokenId> previous, abi::TokenId known, const MotorGrammar& grammar,
+    unsigned max_len, abi::TokenId* out) {
+    const auto cap=std::min(max_len,kMaxBurstBucket);
+    if (!out || cap<2 || committed.empty() || committed.front()!=kActionStart ||
+        grammar.is_complete() || grammar.is_error() || grammar.is_thought_escape()) return {};
+
+    out[0]=known;
+    auto copy=grammar;
+    unsigned length=1;
+    auto append=[&](abi::TokenId token) {
+        if (length==cap || copy.is_complete() || !copy.is_legal(token) || !copy.advance(token)) return false;
+        out[length++]=token;
+        return true;
+    };
+    auto append_tokens=[&](std::span<const abi::TokenId> tokens) {
+        for (auto token:tokens) if (!append(token)) break;
+    };
+    auto append_empty_tail=[&](unsigned separators) {
+        for (;separators<6;++separators) if (!append(kSeparator)) return;
+        append(kActionEnd);
+    };
+    auto result=[&](DraftFamily family) { return length>1?ActionDraft{family,length}:ActionDraft{}; };
+
+    // Separator positions and slices include the known token.
+    std::array<std::size_t,6> separator_positions{};
+    unsigned separators=0;
+    for (std::size_t i=1;i<=committed.size();++i) {
+        const auto token=i==committed.size()?known:committed[i];
+        if (token==kSeparator && separators<separator_positions.size()) separator_positions[separators++]=i;
+    }
+
+    const bool initial_zero=committed.size()==1 && known==kZero;
+    const bool previous_extends_zero=initial_zero && previous.size()>1+kZeroPrefix.size() &&
+        std::equal(kZeroPrefix.begin(),kZeroPrefix.end(),previous.begin()+1);
+    if ((!initial_zero || previous_extends_zero) && previous.size()>committed.size()+1 &&
+        previous[committed.size()]==known && std::equal(committed.begin(),committed.end(),previous.begin())) {
+        append_tokens(previous.subspan(committed.size()+1));
+        if (length>1) {
+            // A matching prior click may extend the empty tail at the final slice.
+            if (separators>=3 && previous.back()==kActionEnd) {
+                auto last=previous.size()-1;
+                while (last>0 && previous[last-1]!=kSeparator) --last;
+                std::string click;
+                for (;last+1<previous.size();++last) click+=lex.text(previous[last]);
+                if (click==" LB") return result(DraftFamily::ClickTail);
+            }
+            return result(DraftFamily::PreviousAction);
+        }
+    }
+
+    if (initial_zero) {
+        append_tokens(std::span(kZeroPrefix).subspan(1));
+        return result(DraftFamily::ZeroPrefix);
+    }
+
+    if (separators==3) {
+        const auto second_begin=separator_positions[1]+1, second_end=separator_positions[2];
+        const auto prefix_begin=second_end+1;
+        const auto prefix_length=committed.size()+1-prefix_begin;
+        const auto repeat=committed.subspan(second_begin,second_end-second_begin);
+        if (!repeat.empty() && prefix_length<=repeat.size() &&
+            (!prefix_length || (known==repeat[prefix_length-1] &&
+                std::equal(committed.begin()+prefix_begin,committed.end(),repeat.begin())))) {
+            append_tokens(repeat.subspan(prefix_length));
+            if (length==1+repeat.size()-prefix_length) append_empty_tail(separators);
+            if (length>1) return result(DraftFamily::RepeatSlice);
+        }
+    }
+
+    if (separators==0 && (known==kSpace || known==kZero)) {
+        unsigned spaces=0;
+        for (auto token:committed.subspan(1)) {
+            const auto& piece=lex.text(token);
+            spaces+=std::count(piece.begin(),piece.end(),' ');
+        }
+        const auto& preceding=lex.text(committed.back());
+        const bool begins_wheel=(known==kSpace && spaces==1) ||
+            (known==kZero && spaces==2 && !preceding.empty() && preceding.back()==' ');
+        if (begins_wheel) {
+            if (known==kSpace && !append(kZero)) return {};
+            append_empty_tail(0);
+            return result(DraftFamily::NumericTail);
+        }
+    }
+
+    if (separators>=3) {
+        append_empty_tail(separators);
+        return result(DraftFamily::EmptyTail);
+    }
+    return {};
+}
+
+bool is_burst_profitable(DraftFamily family, unsigned length, bool ends_with_action_end, bool async_tail_eligible) {
+    // Without a calibrated one-token continuation prior, a reject after the
+    // known token costs a speculative sweep plus a single-token replay.
+    if (family==DraftFamily::None || length<3) return false;
+    if (async_tail_eligible && ends_with_action_end && length<=3) return false;
+    // Short empty tails often reject on the last slice's click token. A
+    // matching prior action is already classified as PreviousAction or ClickTail.
+    return family!=DraftFamily::EmptyTail || length>=5;
+}
+
+namespace {
 __global__ void verify_prefix(const float* logits,const unsigned* ids,const unsigned* masks,
     const unsigned* candidates,unsigned length,unsigned bucket,BurstVerifyResult* out) {
     if(threadIdx.x || blockIdx.x) return;
@@ -118,9 +227,27 @@ host::Status BurstVerifier::verify(CompactLexiconReadout& readout,const __nv_bfl
         return {host::StatusCode::kInvalidArgument,"invalid burst verification arguments"};
     TP_BURST_CUDA(cudaMemcpyAsync(hidden_,last,4096*2,cudaMemcpyDeviceToDevice,stream));
     if(length>1) TP_BURST_CUDA(cudaMemcpyAsync(hidden_+4096,draft,std::size_t(length-1)*4096*2,cudaMemcpyDeviceToDevice,stream));
+    return verify_rows(readout,hidden_,candidates,masks,length,bucket,out,stream);
+}
+
+host::Status BurstVerifier::verify_known_first(CompactLexiconReadout& readout,const __nv_bfloat16* draft,
+    const abi::TokenId* candidates,const unsigned* masks,unsigned length,BurstVerifyResult& out,cudaStream_t stream) {
+    if (!draft || !candidates || !masks || length<2 || length>kMaxBurstBucket)
+        return {host::StatusCode::kInvalidArgument,"invalid known-first burst verification arguments"};
+    const unsigned tail=length-1, bucket=tail<=1?1:tail<=2?2:tail<=4?4:8;
+    if (bucket>max_bucket_)
+        return {host::StatusCode::kInvalidArgument,"known-first tail exceeds verifier capacity"};
+    auto status=verify_rows(readout,draft,candidates+1,masks+16,tail,bucket,out,stream);
+    if (status) { ++out.accepted_len; ++out.valid_len; }
+    return status;
+}
+
+host::Status BurstVerifier::verify_rows(CompactLexiconReadout& readout,const __nv_bfloat16* hidden,
+    const abi::TokenId* candidates,const unsigned* masks,unsigned length,unsigned bucket,
+    BurstVerifyResult& out,cudaStream_t stream) {
     TP_BURST_CUDA(cudaMemcpyAsync(candidates_,candidates,length*4,cudaMemcpyDefault,stream));
     TP_BURST_CUDA(cudaMemcpyAsync(masks_,masks,length*16*4,cudaMemcpyDefault,stream));
-    auto status=readout.execute(hidden_,int(length),nullptr,heads_,logits_,stream);
+    auto status=readout.execute(hidden,int(length),nullptr,heads_,logits_,stream);
     if(!status) return status;
     verify_prefix<<<1,1,0,stream>>>(logits_,ids_,masks_,candidates_,length,bucket,result_);
     TP_BURST_CUDA(cudaGetLastError());

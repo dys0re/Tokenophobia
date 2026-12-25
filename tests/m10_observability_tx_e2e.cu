@@ -15,6 +15,9 @@
 
 namespace tp::engine {
 struct AsyncTailTestAccess {
+    static const ActionHistory& committed(const Session& s) { return s.committed_action_; }
+    static const ActionHistory& pending(const Session& s) { return s.pending_action_; }
+    static const ActionHistory& anchor(const Session& s) { return s.anchor_action_; }
     static void invalidate_shadow_length(EngineRuntime& runtime) {
         ++runtime.impl_->tx.shadow_frontier().tape_pos;
     }
@@ -237,6 +240,10 @@ void test_session(const std::filesystem::path& model, const std::filesystem::pat
     std::cout << "Session free_bytes_at_seal=" << budget.free_bytes_at_seal
         << " allocated_bytes=" << budget.allocated_bytes << " memory_plan_bytes=" << budget.memory_plan_bytes << '\n';
     AllocationAudit audit;
+    const auto history_matches=[](const ActionHistory& history,const StepTelemetry& step) {
+        return history.valid && history.length==step.action_tokens.size() &&
+            std::equal(step.action_tokens.begin(),step.action_tokens.end(),history.ids.begin());
+    };
     {
         Session session(runtime);
         auto shadow = [&](StepTelemetry& out) {
@@ -254,6 +261,8 @@ void test_session(const std::filesystem::path& model, const std::filesystem::pat
         require(!session.rollback_anchor(epoch, tape) && !session.commit_shadow(tx, epoch, tape),
             "accepted a missing anchor or shadow");
         check(shadow(first));
+        require(history_matches(AsyncTailTestAccess::pending(session),first) &&
+            !AsyncTailTestAccess::committed(session).valid,"shadow step published action history early");
         check_gdn(first);
         require(first.vision_cache_hits == 0 && first.vision_cache_misses == 1 &&
             std::isfinite(first.capture_preprocess_ms) && first.capture_preprocess_ms > 0 &&
@@ -267,6 +276,8 @@ void test_session(const std::filesystem::path& model, const std::filesystem::pat
         check(session.abort_shadow(tx, epoch, tape));
         require(tx.transaction_id == first.transaction.transaction_id && tx.phase == Phase::Aborted &&
             epoch == 0 && tape == 0 && !session.has_pending_shadow(), "abort changed canonical state");
+        require(!AsyncTailTestAccess::committed(session).valid &&
+            !AsyncTailTestAccess::pending(session).valid,"aborted first action leaked into history");
         check(session.attenuate_gdn(1.0f, l2));
         require(l2 == 0.0, "abort published speculative recurrent state");
         check(shadow(retry));
@@ -279,10 +290,17 @@ void test_session(const std::filesystem::path& model, const std::filesystem::pat
         require(!session.has_pending_shadow() && tx.transaction_id == retry.transaction.transaction_id &&
             tx.phase == Phase::Committed && epoch == 1 && tape == prompt.size() + retry.token_ids.size(),
             "incorrect shadow commit position");
+        require(history_matches(AsyncTailTestAccess::committed(session),retry) &&
+            !AsyncTailTestAccess::pending(session).valid,"shadow commit did not publish action history");
+        check(session.step_serve_shadow(persistent,{},delta_prompt,{},false,false,1,scratch));
+        check(session.abort_shadow(tx,epoch,tape));
+        require(history_matches(AsyncTailTestAccess::committed(session),retry),"abort replaced committed action");
         check(session.checkpoint_anchor(epoch, tape));
+        require(history_matches(AsyncTailTestAccess::anchor(session),retry),"checkpoint lost action history");
         const auto anchor_epoch = epoch;
         const auto anchor_tape = tape;
         check(advance(second));
+        require(!AsyncTailTestAccess::committed(session).valid,"incomplete synchronous action retained stale history");
         check_gdn(second);
         require(!second.pending_commit && second.epoch == anchor_epoch + 1 &&
             second.tape_pos == anchor_tape + delta_prompt.size() + second.token_ids.size() &&
@@ -297,6 +315,8 @@ void test_session(const std::filesystem::path& model, const std::filesystem::pat
         check(session.abort_shadow(tx,epoch,tape));
         check(session.rollback_anchor(epoch, tape));
         require(epoch == anchor_epoch && tape == anchor_tape, "anchor did not restore cursor");
+        require(history_matches(AsyncTailTestAccess::committed(session),retry) &&
+            !AsyncTailTestAccess::pending(session).valid,"rollback did not restore anchor action");
         check(advance(replay));
         require(second.token_ids == replay.token_ids && same_bits(second.gdn_state_l2, replay.gdn_state_l2),
             "anchor replay changed tokens or GDN state L2");
@@ -313,6 +333,8 @@ void test_session(const std::filesystem::path& model, const std::filesystem::pat
         check(session.reset());
         require(!session.has_pending_shadow() && !session.abort_shadow(tx, epoch, tape) &&
             !session.rollback_anchor(epoch, tape), "reset retained a pending shadow or anchor");
+        require(!AsyncTailTestAccess::committed(session).valid && !AsyncTailTestAccess::pending(session).valid &&
+            !AsyncTailTestAccess::anchor(session).valid,"reset retained action history");
         check(shadow(scratch));
         require(scratch.vision_cache_hits == 0 && scratch.vision_cache_misses == 1,
             "reset retained the vision cache");
@@ -333,12 +355,16 @@ void test_session(const std::filesystem::path& model, const std::filesystem::pat
         check(session.step_serve_shadow(persistent,std::span(&frame,1),prompt,std::span(&begin,1),
             false,false,32,synchronous));
         check(session.commit_shadow(tx,epoch,tape));
+        require(history_matches(AsyncTailTestAccess::committed(session),synchronous),
+            "complete synchronous action missing from history");
         const auto sync_ms=elapsed_ms(start);
         check(session.rollback_anchor(epoch,tape));
         start=Clock::now();
         check(session.step_serve(persistent,std::span(&frame,1),prompt,std::span(&begin,1),
             false,false,32,overlap));
         const auto response_ms=elapsed_ms(start);
+        require(history_matches(AsyncTailTestAccess::pending(session),overlap) &&
+            !AsyncTailTestAccess::committed(session).valid,"async response published the action history early");
         require(synchronous.vision_cache_hits==1 && overlap.vision_cache_hits==1,
             "timing comparison requires identical vision cache hits");
         require(!synchronous.async_tail && overlap.async_tail && session.has_pending_async_tail() &&
@@ -356,6 +382,9 @@ void test_session(const std::filesystem::path& model, const std::filesystem::pat
         const auto checkpoint_ms=elapsed_ms(start);
         require(!session.has_pending_async_tail() && epoch==overlap.epoch && tape==overlap.tape_pos,
             "checkpoint did not publish async tail");
+        require(history_matches(AsyncTailTestAccess::committed(session),overlap) &&
+            history_matches(AsyncTailTestAccess::anchor(session),overlap) &&
+            !AsyncTailTestAccess::pending(session).valid,"async drain did not publish action history");
         check(session.attenuate_gdn(1.0f,l2));
         require(same_bits(l2,synchronous.gdn_state_l2),"async tail changed committed GDN norm");
         std::cout<<"Async tail sync_ms="<<sync_ms<<" response_ms="<<response_ms
@@ -369,6 +398,11 @@ void test_session(const std::filesystem::path& model, const std::filesystem::pat
         require(!session.has_pending_async_tail() && scratch.epoch==overlap.epoch &&
             scratch.tape_pos==overlap.tape_pos,"next step did not drain async tail");
         check(session.abort_shadow(tx,epoch,tape));
+        check(session.step_serve(SessionMode::StatelessWindow,{},delta_prompt,{},false,false,1,scratch));
+        require(history_matches(AsyncTailTestAccess::committed(session),overlap),
+            "stateless step modified the persistent action history slot");
+        check(session.reset());
+        require(!AsyncTailTestAccess::committed(session).valid,"reset retained the completed action");
     }
     for (bool launch : {false,true}) {
         StepTelemetry acknowledged;

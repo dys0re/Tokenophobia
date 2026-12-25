@@ -103,6 +103,14 @@ inline void step(Session& session,const Json& request,bool shadow,bool& flushed)
         <<",\"thought_escape\":"<<(out.thought_escape?"true":"false")
         <<",\"burst_proposals\":"<<out.burst_proposals<<",\"burst_accepted_tokens\":"<<out.burst_accepted_tokens
         <<",\"burst_correction_overrides\":"<<out.burst_correction_overrides
+        <<",\"burst_prechecks\":"<<out.burst_prechecks
+        <<",\"burst_precheck_rejects\":"<<out.burst_precheck_rejects
+        <<",\"burst_cost_skips\":"<<out.burst_cost_skips
+        <<",\"burst_previous_action_proposals\":"<<out.burst_previous_action_proposals
+        <<",\"burst_full_accepts\":"<<out.burst_full_accepts
+        <<",\"burst_partial_accepts\":"<<out.burst_partial_accepts
+        <<",\"burst_j1_rejects\":"<<out.burst_j1_rejects
+        <<",\"burst_replay_sweeps\":"<<out.burst_replay_sweeps
         <<",\"vision_cache_hits\":"<<out.vision_cache_hits<<",\"vision_cache_misses\":"<<out.vision_cache_misses
         <<std::defaultfloat<<std::setprecision(std::numeric_limits<double>::max_digits10)
         <<",\"action_start_logit\":"<<out.action_start_logit<<",\"thought_start_logit\":"<<out.thought_start_logit

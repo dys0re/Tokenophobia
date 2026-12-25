@@ -24,9 +24,10 @@ struct TapeAttentionWorkspace {
     void* data;
     std::size_t bytes;
     std::uint32_t wide_from=2048;
+    std::uint32_t split8_from=0; // Active context threshold, fixed after startup.
 };
 // Startup only. Borrows the projection scratch and zero query buffer.
-host::Status tune_prefill(TapeAttentionWorkspace&, void* scratch, std::size_t bytes,
+host::Status tune_prefill(TapeAttentionWorkspace&, const abi::DeviceSpec&, void* scratch, std::size_t bytes,
                           const __nv_bfloat16* q, __nv_bfloat16* out, std::uint32_t rows);
 // Returns zero for invalid dimensions/device. Maxima must bound subsequent calls;
 // allocation must be float aligned. No launch function allocates or synchronizes.

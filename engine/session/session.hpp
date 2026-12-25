@@ -2,6 +2,7 @@
 #include "engine/bootstrap/bootstrap.hpp"
 #include "clock/actuator/actuator.hpp"
 #include "core/host/status.hpp"
+#include <array>
 #include <exception>
 #include <span>
 #include <string>
@@ -15,6 +16,9 @@ struct StepTelemetry {
     std::uint32_t tape_pos{};
     std::uint64_t decode_weight_sweeps{}, burst_proposals{}, burst_accepted_tokens{};
     std::uint64_t burst_correction_overrides{};
+    std::uint64_t burst_prechecks{}, burst_precheck_rejects{}, burst_cost_skips{};
+    std::uint64_t burst_previous_action_proposals{};
+    std::uint64_t burst_full_accepts{}, burst_partial_accepts{}, burst_j1_rejects{}, burst_replay_sweeps{};
     std::uint32_t vision_cache_hits{}, vision_cache_misses{};
     double action_start_logit{0.0}, thought_start_logit{0.0}, margin_action_minus_thought{0.0};
     double committed_tokens_per_weight_sweep{};
@@ -31,6 +35,11 @@ struct StepTelemetry {
     double gdn_state_l2{0.0}, gdn_state_rms{0.0}, gdn_delta_l2{0.0}, gdn_rel_delta{0.0}, gdn_cosine{0.0}, gdn_max_abs{0.0};
     bool pending_commit = false;
     bool async_tail = false;
+};
+struct ActionHistory {
+    std::array<abi::TokenId,128> ids{};
+    std::uint32_t length{0};
+    bool valid{false};
 };
 // One live Session per runtime, no concurrent callers.
 class Session {
@@ -66,6 +75,10 @@ private:
     EngineRuntime& runtime_;
     SessionMode mode_;
     bool suffix_burst_;
+    ActionHistory committed_action_, pending_action_, anchor_action_;
+    bool action_history_current_=false; // A stateless window replaces the frontier without touching the history slot.
+    void publish_action(const ActionHistory&);
+    friend struct AsyncTailTestAccess;
     std::uint64_t step_id_=0;
     bool pending_shadow_commit_=false;
     std::uint32_t pending_shadow_len_=0;

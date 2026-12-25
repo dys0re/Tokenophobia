@@ -173,12 +173,13 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
         check(r.tx.begin_transaction(compute));
         check(r.trunk.forward(nullptr,r.embedding.p,int(config.max_prompt_tokens),
             {addr(r.positions[0].p),addr(r.positions[1].p),addr(r.positions[2].p),config.max_prompt_tokens,0},r.tape,r.tx.shadow_frontier(),r.output.p,compute));
-        const auto warm_count=std::min({8u,config.max_prompt_tokens,cap-config.max_prompt_tokens});
+        const auto warm_count=std::min({8u,config.max_prompt_tokens,cap});
         if (warm_count) {
             const std::array<abi::TokenId,8> warm{248079,248079,248079,248079,248079,248079,248079,248078};
             for (unsigned n=1;n<=warm_count;++n) {
-                // Reset the cursor so every warmup shape fits the same tape window.
-                r.tx.shadow_frontier().tape_pos=config.max_prompt_tokens;
+                // Cover all decode shapes, including eight-query split attention,
+                // even when prefill took most of the configured tape capacity.
+                r.tx.shadow_frontier().tape_pos=std::min(config.max_prompt_tokens,cap-n);
                 r.forward_tokens(std::span(warm.data(),n),r.tx.shadow_frontier());
             }
         }
@@ -188,8 +189,8 @@ EngineRuntime::EngineRuntime(const EngineConfig& config):impl_(std::make_unique<
             std::array<abi::TokenId,8> candidates{}; candidates.fill(248079);
             std::array<std::uint32_t,8*16> masks{}; masks.fill(~0u);
             motor::BurstVerifyResult verified{};
-            check(r.verifier.verify(r.head,reinterpret_cast<const __nv_bfloat16*>(r.tx.shadow_frontier().last_hidden),
-                r.output.p,candidates.data(),masks.data(),8,8,verified,r.pipeline.compute_stream()));
+            for (unsigned n=2;n<=8;++n)
+                check(r.verifier.verify_known_first(r.head,r.output.p,candidates.data(),masks.data(),n,verified,compute));
         }
         if (config.enable_thought_escape) {
             if (r.lexicon.local_id(248046)<0) r.full_logits.allocate(motor::MotorLexicon::vocab);

@@ -62,6 +62,7 @@ struct EngineRuntime::Impl {
     std::vector<unsigned char> vision_cache_frames;
     // Boot warmup queues 1+...+8 rows. Decode recycles staging after each readout.
     static constexpr std::size_t staging_rows=36;
+    static_assert(staging_rows >= motor::kMaxBurstBucket * (motor::kMaxBurstBucket + 1) / 2);
     host::PinnedHostBuffer staging;
     std::size_t staged{};
     std::size_t pipeline_slot{};

@@ -20,6 +20,8 @@ using U = std::uint64_t;
 namespace tape = tp::cortex::tape;
 constexpr U capacity=262144, payload_bytes=U{1}<<32, scale_bytes=U{1}<<25;
 constexpr std::array<unsigned,6> positions={0,1,131071,131072,262142,262143};
+constexpr unsigned causal_positions[]={2040,2043,2047,4088,4091,4095,8184,8187,8191,
+    16376,16379,16383,32760,32763,32767};
 void require(bool yes, const std::string& message) { if (!yes) throw std::runtime_error(message); }
 void check(cudaError_t s) { require(s==cudaSuccess,cudaGetErrorString(s)); }
 void check(const tp::host::Status& s) { require(s.ok(),s.message()); }
@@ -223,12 +225,13 @@ void rejection_tests(const tp::abi::TapeView& t,Buffer& k,Buffer& v,const tp::ab
     std::cout<<"Bounds rejection: "<<rejects<<"/22 calls rejected; invalid view checks passed\n";
 }
 void workspace_tests(const tp::abi::DeviceSpec& dev) {
-    for (unsigned ctx:{1u,32u,64u,256u,257u,131080u,262144u}) for (unsigned maxq:{1u,4u,16u,32u,64u}) {
+    for (unsigned ctx:{1u,32u,64u,256u,257u,131080u,262144u}) for (unsigned maxq:{1u,4u,8u,16u,32u,64u}) {
         if (maxq>ctx) continue;
         const U size=tape::tape_gqa_workspace_bytes(dev,maxq,ctx);
         for (U q=1;q<=maxq;++q) for (U c:{q,U{ctx}}) {
-            const U split=std::min((c+255)/256,std::max(U{1},(U{dev.sm_count}*8+q*16-1)/(q*16)));
-            require(size>=q*16*split*258*sizeof(float),"workspace bound underestimated");
+            const U legacy=std::min((c+255)/256,std::max(U{1},(U{dev.sm_count}*8+q*16-1)/(q*16)));
+            const U split=q<=8 && c>128?std::min((c+63)/64,(U{dev.sm_count}*24+q*4-1)/(q*4)):1;
+            require(size>=q*16*std::max(legacy,split)*258*sizeof(float),"workspace bound underestimated");
         }
     }
     require(tape::tape_gqa_workspace_bytes(dev,16,64)>=U{16}*16*258*4,"small-context workspace regression");
@@ -245,16 +248,19 @@ Metrics metrics(const std::vector<float>& a,const std::vector<float>& b) {
 // avoiding a multi-GB CPU copy without omitting their softmax contribution.
 std::vector<float> reference(const std::vector<float>& q,unsigned qlen,unsigned start,unsigned ctx,
     unsigned layer,const Quantized* dense) {
-    std::array<Quantized,6> signals;
-    if (!dense) for (unsigned pi=0;pi<6;++pi) signals[pi]=quantize(floats(signal(layer,pi)));
+    std::vector<unsigned> sparse_positions(positions.begin(),positions.end());
+    sparse_positions.insert(sparse_positions.end(),std::begin(causal_positions),std::end(causal_positions));
+    std::vector<Quantized> signals;
+    if (!dense) for (unsigned pi=0;pi<sparse_positions.size();++pi)
+        signals.push_back(quantize(floats(signal(layer,pi))));
     std::vector<float> out(U{qlen}*16*256);
     for (U qi=0;qi<qlen;++qi) for (U head=0;head<16;++head) {
         const U limit=std::min(U{ctx},U{start}+qi+1),kh=head/4;
         std::vector<float> logits,weights;
         std::vector<const float*> rows;
         float m=0; U background=limit;
-        for (U pos=0;pos<(dense ? limit : positions.size());++pos) {
-            if (!dense && positions[pos]>=limit) continue;
+        for (U pos=0;pos<(dense ? limit : sparse_positions.size());++pos) {
+            if (!dense && sparse_positions[pos]>=limit) continue;
             const float* key=dense ? dense->values.data()+(pos*4+kh)*256 : signals[pos].values.data()+kh*256;
             float dot=0; for (U d=0;d<256;++d) dot+=q[(qi*16+head)*256+d]*key[d];
             logits.push_back(dot*0.0625f); rows.push_back(key); m=std::max(m,logits.back());
@@ -272,7 +278,7 @@ std::vector<float> reference(const std::vector<float>& q,unsigned qlen,unsigned 
     return out;
 }
 void attention_test(const tp::abi::TapeView& t,const tp::abi::DeviceSpec& dev,
-    Buffer& k,Buffer& v,unsigned ctx,unsigned qlen,unsigned layer,bool long_context) {
+    Buffer& k,Buffer& v,unsigned ctx,unsigned qlen,unsigned layer,bool long_context,unsigned future=0) {
     Quantized dense;
     if (!long_context) {
         std::vector<__nv_bfloat16> input(U{ctx}*1024);
@@ -283,7 +289,7 @@ void attention_test(const tp::abi::TapeView& t,const tp::abi::DeviceSpec& dev,
         dense=quantize(floats(input)); upload(k.ptr<__nv_bfloat16>(),input);
         check(tape::tape_append_kv_bf16(t,layer,0,ctx,k.ptr<__nv_bfloat16>(),k.ptr<__nv_bfloat16>(),nullptr));
     }
-    const unsigned start=ctx-qlen;
+    const unsigned start=ctx-qlen-future;
     std::vector<__nv_bfloat16> q(U{qlen}*16*256);
     for (U qi=0;qi<qlen;++qi) for (U h=0;h<16;++h) for (U d=0;d<256;++d) {
         const float x=long_context ? (d==0 ? 5.0f+float(h)*0.03125f : float(int((d+h+qi)%7)-3)*0.015625f) : std::cos(float(qi*7+h*13+d)*0.031f);
@@ -327,6 +333,32 @@ void attention_test(const tp::abi::TapeView& t,const tp::abi::DeviceSpec& dev,
     // magnitude-scaled bound and additionally check every rounded component.
     require(m.max_abs<=0.004*reference_peak && m.rel_l2<=0.004 && m.cosine>=0.99999,"attention accuracy");
     for (U off:{U{0},workspace.bytes-256}) for (auto byte:download(workspace.ptr<unsigned char>(off),256)) require(byte==0xa5,"workspace canary corrupted");
+    if (qlen==8 && (ctx==4096 || ctx==16384 || ctx==32768)) {
+        cudaEvent_t begin{},end{};
+        check(cudaEventCreate(&begin)); check(cudaEventCreate(&end));
+        auto tiled=w; tiled.split8_from=ctx+1;
+        auto run=[&](tape::TapeAttentionWorkspace workspace) {
+            check(tape::tape_gqa_attention_bf16(t,dev,workspace,layer,k.ptr<__nv_bfloat16>(),
+                v.ptr<__nv_bfloat16>(),qlen,start,ctx,nullptr));
+        };
+        run(tiled); sync();
+        const auto benchmark_before=free_memory();
+        std::array<float,5> tiled_times{},split_times{};
+        for (unsigned trial=0;trial<tiled_times.size();++trial) {
+            for (bool split:{false,true}) {
+                check(cudaEventRecord(begin));
+                for (unsigned i=0;i<20;++i) run(split?w:tiled);
+                check(cudaEventRecord(end)); check(cudaEventSynchronize(end));
+                auto& ms=split?split_times[trial]:tiled_times[trial];
+                check(cudaEventElapsedTime(&ms,begin,end));
+            }
+        }
+        unchanged(benchmark_before);
+        std::sort(tiled_times.begin(),tiled_times.end());
+        std::sort(split_times.begin(),split_times.end());
+        std::cout<<"M14 q_len=8 ctx="<<ctx<<" tiled_us="<<tiled_times[2]*50<<" split_us="<<split_times[2]*50<<'\n';
+        check(cudaEventDestroy(begin)); check(cudaEventDestroy(end));
+    }
     auto insufficient=w; insufficient.bytes=0;
     require(!tape::tape_gqa_attention_bf16(t,dev,insufficient,layer,k.ptr<__nv_bfloat16>(),v.ptr<__nv_bfloat16>(),qlen,start,ctx,nullptr).ok(),"undersized workspace accepted");
 }
@@ -337,7 +369,7 @@ int main(int argc,char** argv) {
         tp::abi::DeviceSpec dev{}; check(tp::host::probe_device(0,dev));
         std::cout<<std::setprecision(12)<<tp::host::format_device_spec(dev)<<'\n';
         require(dev.sm_arch>=80,"sm_80+ required");
-        // Cover both 68-token FP32 KV input and 64-token, 16-head BF16 queries.
+        // The IO buffers also fit 256 dense BF16 KV rows for the short-context tests.
         constexpr U io_bytes=std::max(U{68}*4*256*sizeof(float),U{64}*16*256*sizeof(__nv_bfloat16));
         Buffer payload(payload_bytes+512),scales(scale_bytes+512),k(io_bytes),v(io_bytes);
         for (Buffer* b:{&payload,&scales}) {
@@ -364,11 +396,20 @@ int main(int argc,char** argv) {
         attention_test(t,dev,k,v,32,16,2,false);
         attention_test(t,dev,k,v,64,32,2,false);
         attention_test(t,dev,k,v,68,64,2,false);
+        for (unsigned qlen:{1u,2u,4u,7u,8u,9u,16u})
+            for (unsigned ctx:{128u,256u}) attention_test(t,dev,k,v,ctx,qlen,2,false);
         initialize(t,dev); write_signals(t,k,false,v);
+        for (unsigned i=0;i<std::size(causal_positions);++i) {
+            upload(k.ptr<__nv_bfloat16>(),signal(7,positions.size()+i));
+            check(tape::tape_append_kv_bf16(t,7,causal_positions[i],1,k.ptr<__nv_bfloat16>(),k.ptr<__nv_bfloat16>(),nullptr));
+        }
+        for (unsigned ctx:{2048u,4096u,8192u,16384u,32768u})
+            attention_test(t,dev,k,v,ctx,8,7,true,2);
         for (unsigned ctx:{131080u,262144u}) for (unsigned qlen:{1u,4u}) attention_test(t,dev,k,v,ctx,qlen,7,true);
+        attention_test(t,dev,k,v,262144,8,7,true);
         guards(payload,scales);
         std::cout<<"PASS: exact_bits_compared="<<bit_checks<<" allocation_checks="<<allocation_checks
-            <<" (all 0 B delta), 9 attention cases, 256K tape and all canaries intact\n";
+            <<" (all 0 B delta), 29 attention cases, 256K tape and all canaries intact\n";
         return 0;
     } catch (const std::exception& e) { std::cerr<<"FAIL: "<<e.what()<<'\n'; return 1; }
 }

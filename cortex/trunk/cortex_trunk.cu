@@ -170,12 +170,12 @@ void CortexTrunk::initialize(const TrunkWeights& w,int max_seq_len,KVAttention a
             convert<<<1,32>>>(w.layers[l].dt_bias,gates+32,std::size_t(32));
         }
         check(cudaGetLastError());
+        if (adapter==fp8_tape_attention) {
+            auto status=tape::tune_prefill(attention_context_.workspace,attention_context_.device,
+                                          ws.tile,max_seq_len>8?tile_bytes:0,ws.nx,ws.context,max_seq_len);
+            if (!status) throw std::runtime_error(status.message());
+        }
         if (max_seq_len>8) {
-            if (adapter==fp8_tape_attention) {
-                auto status=tape::tune_prefill(attention_context_.workspace,ws.tile,tile_bytes,
-                                               ws.nx,ws.context,max_seq_len);
-                if (!status) throw std::runtime_error(status.message());
-            }
             abi::TargetProfile profile{};
             profile.workspace_bytes=tile_bytes;
             check(cudaMemset(ws.gate,0,std::size_t(max_seq_len)*12288*2));

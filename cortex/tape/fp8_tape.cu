@@ -8,6 +8,7 @@
 namespace tp::cortex::tape {
 namespace {
 using U = std::uint64_t;
+constexpr unsigned kMaxSplitDecodeQueries = 8;
 using host::Status;
 Status invalid() { return {host::StatusCode::kInvalidArgument, "invalid FP8 tape arguments"}; }
 __device__ float decode(unsigned char b) {
@@ -496,13 +497,28 @@ std::size_t tape_gqa_workspace_bytes(const abi::DeviceSpec& dev, std::uint32_t q
     U parts=0;
     for (U n=1;n<=U{q};++n) {
         U split=legacy_splits(dev,n,ctx);
-        if (n<8) split=std::max(split,decode_splits(dev,n,ctx));
+        if (n<=kMaxSplitDecodeQueries) split=std::max(split,decode_splits(dev,n,ctx));
         parts=std::max(parts,n*16*split);
     }
     return static_cast<std::size_t>(parts*258*sizeof(float));
 }
-host::Status tune_prefill(TapeAttentionWorkspace& w, void* scratch, std::size_t bytes,
-                          const BF* q, BF* out, unsigned rows) {
+host::Status tune_prefill(TapeAttentionWorkspace& w, const abi::DeviceSpec& dev,
+                          void* scratch, std::size_t bytes, const BF* q, BF* out, unsigned rows) {
+    // Load every dispatch target before the runtime seals, even when the
+    // projection scratch is too small to run the timing trials.
+    const void* kernels[]={
+        reinterpret_cast<const void*>(partial_attention<true,false>),
+        reinterpret_cast<const void*>(partial_attention<false,true>),
+        reinterpret_cast<const void*>(grouped_attention),
+        reinterpret_cast<const void*>(merge_attention),
+        reinterpret_cast<const void*>(tiled_attention<32,32>),
+        reinterpret_cast<const void*>(tiled_attention<64,32>),
+    };
+    for (const auto* kernel:kernels) {
+        cudaFuncAttributes attributes{};
+        auto status=Status::cuda(cudaFuncGetAttributes(&attributes,kernel),"preload tape attention kernel");
+        if (!status) return status;
+    }
     constexpr unsigned capacity=4096;
     constexpr std::size_t payload=8ull*4*capacity*256, scales=payload/128;
     if (rows<512 || bytes<2*(payload+scales)) return {};
@@ -518,29 +534,53 @@ host::Status tune_prefill(TapeAttentionWorkspace& w, void* scratch, std::size_t 
     if (!status) return status;
     status=Status::cuda(cudaEventCreate(&events.stop),"attention timing stop");
     if (!status) return status;
-    rows=std::min(rows,896u);
-    float times[2]{};
-    for (unsigned wide=0;wide<2;++wide) {
-        for (int trial=0;trial<3;++trial) {
-            if (trial==1) {
-                status=Status::cuda(cudaEventRecord(events.start),"attention timing record");
-                if (!status) return status;
-            }
-            if (wide)
-                tiled_attention<64,32><<<dim3((rows+15)/16,4),256>>>(tape,0,q,out,rows,capacity-rows);
-            else
-                tiled_attention<32,32><<<dim3((rows+7)/8,4),128>>>(tape,0,q,out,rows,capacity-rows);
-            status=Status::cuda(cudaGetLastError(),"attention tuning launch");
-            if (!status) return status;
+
+    auto time_launches=[&](auto launch,unsigned trials,float& ms) {
+        auto timed=launch();
+        if (!timed) return timed;
+        timed=Status::cuda(cudaEventRecord(events.start),"attention timing record");
+        if (!timed) return timed;
+        for (unsigned i=0;i<trials;++i) {
+            timed=launch();
+            if (!timed) return timed;
         }
-        status=Status::cuda(cudaEventRecord(events.stop),"attention timing end");
-        if (!status) return status;
-        status=Status::cuda(cudaEventSynchronize(events.stop),"attention tuning sync");
-        if (!status) return status;
-        status=Status::cuda(cudaEventElapsedTime(&times[wide],events.start,events.stop),"attention timing");
-        if (!status) return status;
-    }
-    if (times[1]<times[0]) w.wide_from=512;
+        timed=Status::cuda(cudaEventRecord(events.stop),"attention timing end");
+        if (!timed) return timed;
+        timed=Status::cuda(cudaEventSynchronize(events.stop),"attention timing sync");
+        if (!timed) return timed;
+        return Status::cuda(cudaEventElapsedTime(&ms,events.start,events.stop),"attention timing");
+    };
+    rows=std::min(rows,896u);
+    float narrow_ms{},wide_ms{};
+    status=time_launches([&] {
+        tiled_attention<32,32><<<dim3((rows+7)/8,4),128>>>(tape,0,q,out,rows,capacity-rows);
+        return Status::cuda(cudaGetLastError(),"narrow prefill tuning launch");
+    },2,narrow_ms);
+    if (!status) return status;
+    status=time_launches([&] {
+        tiled_attention<64,32><<<dim3((rows+15)/16,4),256>>>(tape,0,q,out,rows,capacity-rows);
+        return Status::cuda(cudaGetLastError(),"wide prefill tuning launch");
+    },2,wide_ms);
+    if (!status) return status;
+    if (wide_ms<narrow_ms) w.wide_from=512;
+
+    constexpr auto never_split=std::numeric_limits<std::uint32_t>::max();
+    auto tiled=w;
+    tiled.wide_from=never_split;
+    tiled.split8_from=never_split;
+    auto split=w;
+    split.split8_from=0;
+    auto launch_decode=[&](TapeAttentionWorkspace workspace) {
+        constexpr auto queries=kMaxSplitDecodeQueries;
+        // Include the merge in the timing and use the production split count.
+        return tape_gqa_attention_bf16(tape,dev,workspace,0,q,out,queries,capacity-queries,capacity,nullptr);
+    };
+    float tiled_ms{},split_ms{};
+    status=time_launches([&] { return launch_decode(tiled); },8,tiled_ms);
+    if (!status) return status;
+    status=time_launches([&] { return launch_decode(split); },8,split_ms);
+    if (!status) return status;
+    w.split8_from=split_ms<tiled_ms?0u:never_split;
     return {};
 }
 host::Status tape_gqa_attention_bf16(const abi::TapeView& t, const abi::DeviceSpec& dev,
@@ -550,7 +590,7 @@ host::Status tape_gqa_attention_bf16(const abi::TapeView& t, const abi::DeviceSp
     if (!q || !out || !qlen || !ctx || ctx>t.capacity || U{start}+U{qlen}>ctx || dev.sm_arch<80 || !dev.sm_count || !w.data || reinterpret_cast<U>(w.data)%alignof(float)) return invalid();
     if (w.bytes<U{qlen}*16*legacy_splits(dev,qlen,ctx)*258*sizeof(float)) return invalid();
     const U active=U{start}+qlen;
-    if (qlen>=8) {
+    if (qlen>kMaxSplitDecodeQueries || (qlen==kMaxSplitDecodeQueries && active<w.split8_from)) {
         if (qlen>=w.wide_from)
             tiled_attention<64,32><<<dim3((qlen+15)/16,4),256,0,stream>>>(t,layer,q,out,qlen,start);
         else
